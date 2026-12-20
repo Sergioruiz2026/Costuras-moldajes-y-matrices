@@ -1,0 +1,10 @@
+streamlit>=1.35.0
+pillow>=10.0.0
+reportlab>=4.0.0
+numpy>=1.26.0
+pymupdf>=1.24.0
+pyembroidery>=1.5.1
+vtracer>=1.0.0
+scikit-image>=0.21.0
+# opencv-python mejora aun mas el trazado de contornos; opcional
+# opencv-python>=4.8.0
