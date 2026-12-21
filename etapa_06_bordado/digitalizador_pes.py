@@ -725,6 +725,64 @@ def _generate_stitch_preview_png(
     return buf.getvalue()
 
 
+def _extract_animation_data(
+    pattern: Any,
+    palette_colors: List[Tuple[int, int, int]],
+    max_pts: int = 120_000,
+) -> Optional[Dict[str, Any]]:
+    """Extrae coords de puntadas para animación JS en el navegador.
+
+    Devuelve None si no hay datos. Los puntos se normalizan a 0-1000 en cada
+    eje; el aspect ratio real se devuelve por separado para que el canvas JS
+    tenga las proporciones correctas.
+    """
+    if pyembroidery is None or not getattr(pattern, "stitches", None):
+        return None
+    raw = pattern.stitches
+    if not raw:
+        return None
+
+    all_x = [int(s[0]) for s in raw]
+    all_y = [int(s[1]) for s in raw]
+    min_x, max_x = min(all_x), max(all_x)
+    min_y, max_y = min(all_y), max(all_y)
+    rx = max(1, max_x - min_x)
+    ry = max(1, max_y - min_y)
+
+    CMD_STITCH = 0
+    CMD_JUMP   = 1
+    CMD_COLOR  = 2
+
+    pts: List[List[int]] = []
+    for s in raw:
+        x, y, cmd = int(s[0]), int(s[1]), int(s[2])
+        nx = round((x - min_x) / rx * 1000)
+        ny = round((y - min_y) / ry * 1000)
+        if cmd == pyembroidery.STITCH:
+            pts.append([nx, ny, CMD_STITCH])
+        elif cmd == pyembroidery.JUMP:
+            pts.append([nx, ny, CMD_JUMP])
+        elif cmd == pyembroidery.COLOR_CHANGE:
+            pts.append([0, 0, CMD_COLOR])
+        elif cmd == pyembroidery.END:
+            break
+
+    # Si hay demasiados puntos, submuestrear preservando cambios de color
+    if len(pts) > max_pts:
+        step = len(pts) / max_pts
+        sampled: List[List[int]] = []
+        for i, p in enumerate(pts):
+            if p[2] == CMD_COLOR or round(i / step) != round((i - 1) / step):
+                sampled.append(p)
+        pts = sampled
+
+    return {
+        "pts":    pts,
+        "colors": ["#{:02X}{:02X}{:02X}".format(*c) for c in palette_colors],
+        "aspect": rx / ry,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Función principal
 # ---------------------------------------------------------------------------
@@ -890,6 +948,7 @@ def digitize_image_to_pes(
 
     # Renderizar preview de puntadas reales antes de que el patrón quede en memoria
     stitch_preview_png = _generate_stitch_preview_png(pattern, palette_colors)
+    animation_data     = _extract_animation_data(pattern, palette_colors)
 
     preview_img = Image.fromarray(preview_rgb, mode="RGB")
     prev_buf = io.BytesIO()
@@ -912,9 +971,10 @@ def digitize_image_to_pes(
             }
             for i in range(n)
         ],
-        "colors":       ["#{:02X}{:02X}{:02X}".format(*c) for c in palette_colors],
-        "width_mm":     actual_width_mm,
-        "height_mm":    actual_height_mm,
-        "pes_version":  pes_version,
-        "preview_png":  prev_buf.getvalue(),
+        "colors":         ["#{:02X}{:02X}{:02X}".format(*c) for c in palette_colors],
+        "width_mm":       actual_width_mm,
+        "height_mm":      actual_height_mm,
+        "pes_version":    pes_version,
+        "preview_png":    prev_buf.getvalue(),
+        "animation_data": animation_data,
     }

@@ -4,6 +4,7 @@ Rediseño profesional: tabs, stepper, CSS con variables, responsive.
 Toda la lógica de negocio permanece intacta; solo cambia presentación.
 """
 import hashlib
+import json
 import os
 import re
 import uuid
@@ -11,6 +12,7 @@ from datetime import datetime
 from typing import Any, Dict, List
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from etapa_01_nucleo.constantes import (
     DEFAULT_TECH_SKETCH,
@@ -1479,6 +1481,198 @@ def _render_embroidery_plan(result: Dict[str, Any], hoop_label: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Animación de simulación de bordado (HTML5 Canvas)
+# ---------------------------------------------------------------------------
+
+def _build_embroidery_animation_html(anim: Dict[str, Any]) -> str:
+    pts_json    = json.dumps(anim["pts"])
+    colors_json = json.dumps(anim["colors"])
+    aspect      = float(anim["aspect"])
+    n_colors    = len(anim["colors"])
+
+    MAX_DIM = 480
+    if aspect >= 1:
+        cw = MAX_DIM
+        ch = max(80, round(MAX_DIM / aspect))
+    else:
+        ch = MAX_DIM
+        cw = max(80, round(MAX_DIM * aspect))
+
+    total_pts = len(anim["pts"])
+
+    return f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+*{{box-sizing:border-box;margin:0;padding:0}}
+body{{
+  background:#1e1e2e;
+  display:flex;flex-direction:column;align-items:center;
+  padding:10px;font-family:system-ui,sans-serif;color:#cdd6f4;
+}}
+.wrap{{position:relative;border:4px solid #45475a;border-radius:8px;overflow:hidden;
+       box-shadow:0 4px 20px rgba(0,0,0,.5);margin-bottom:10px}}
+#sc{{display:block;background:#fafaf8}}
+#nl{{position:absolute;top:0;left:0;pointer-events:none}}
+.row{{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:center;margin-top:6px}}
+button{{padding:7px 16px;border:none;border-radius:6px;cursor:pointer;font-size:13px;font-weight:600}}
+#btnPlay{{background:#89b4fa;color:#1e1e2e}}
+#btnPlay:hover{{background:#74c7ec}}
+#btnPlay:disabled{{opacity:.45;cursor:default}}
+#btnReset{{background:#45475a;color:#cdd6f4}}
+#btnReset:hover{{background:#585b70}}
+input[type=range]{{width:110px;accent-color:#89b4fa}}
+.pill{{display:flex;align-items:center;gap:5px;background:#313244;
+       padding:3px 9px;border-radius:999px;font-size:11px}}
+.dot{{width:13px;height:13px;border-radius:50%;border:1px solid rgba(255,255,255,.25);flex-shrink:0}}
+.pbar-wrap{{width:100%;max-width:{cw}px;margin-top:6px}}
+.pbar{{height:7px;background:#313244;border-radius:3px;overflow:hidden}}
+.pfill{{height:100%;background:linear-gradient(90deg,#89b4fa,#cba6f7);border-radius:3px;width:0%}}
+.stat{{display:flex;justify-content:space-between;font-size:11px;color:#6c7086;margin-top:4px}}
+label{{font-size:12px;display:flex;align-items:center;gap:5px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <canvas id="sc" width="{cw}" height="{ch}"></canvas>
+  <canvas id="nl" width="{cw}" height="{ch}"></canvas>
+</div>
+<div class="row">
+  <button id="btnPlay">&#9654; Iniciar</button>
+  <button id="btnReset">&#8635; Reiniciar</button>
+  <label>Velocidad <input type="range" id="spd" min="1" max="100" value="35"></label>
+  <div class="pill"><div class="dot" id="cdot"></div><span id="clabel">Hilo 1</span></div>
+</div>
+<div class="pbar-wrap">
+  <div class="pbar"><div class="pfill" id="pf"></div></div>
+  <div class="stat"><span id="pcnt">0 puntadas</span><span id="pstep">Hilo 1 de {n_colors}</span></div>
+</div>
+<script>
+const PTS={pts_json};
+const COLORS={colors_json};
+const TOTAL={total_pts};
+const N_COLORS={n_colors};
+const CW={cw},CH={ch},PAD=14;
+const DW=CW-PAD*2,DH=CH-PAD*2;
+
+const sc=document.getElementById('sc');
+const nl=document.getElementById('nl');
+const ctx=sc.getContext('2d');
+const nCtx=nl.getContext('2d');
+
+ctx.fillStyle='#fafaf8';
+ctx.fillRect(0,0,CW,CH);
+
+let idx=0,colorIdx=0,prevX=null,prevY=null,inJump=true;
+let running=false,raf=null,stitchCnt=0;
+
+function toX(n){{return PAD+n/1000*DW;}}
+function toY(n){{return PAD+n/1000*DH;}}
+function getColor(){{return COLORS[Math.min(colorIdx,COLORS.length-1)];}}
+
+function getBatch(){{
+  const v=parseInt(document.getElementById('spd').value);
+  return Math.max(1,Math.round(5*Math.pow(2000,(v-1)/99)));
+}}
+
+function drawNeedle(x,y){{
+  nCtx.clearRect(0,0,CW,CH);
+  if(x===null)return;
+  nCtx.beginPath();nCtx.arc(x,y,7,0,Math.PI*2);
+  nCtx.fillStyle='rgba(0,0,0,.25)';nCtx.fill();
+  nCtx.beginPath();nCtx.arc(x,y,4.5,0,Math.PI*2);
+  nCtx.fillStyle=getColor();nCtx.fill();
+  nCtx.beginPath();nCtx.arc(x,y,1.8,0,Math.PI*2);
+  nCtx.fillStyle='#fff';nCtx.fill();
+}}
+
+function updateUI(){{
+  const pct=TOTAL>0?idx/TOTAL*100:0;
+  document.getElementById('pf').style.width=pct.toFixed(2)+'%';
+  document.getElementById('pcnt').textContent=stitchCnt.toLocaleString('es-CL')+' puntadas';
+  document.getElementById('pstep').textContent='Hilo '+(colorIdx+1)+' de '+N_COLORS;
+  document.getElementById('cdot').style.background=getColor();
+  document.getElementById('clabel').textContent='Hilo '+(colorIdx+1)+' · '+getColor();
+}}
+
+function animate(){{
+  if(!running)return;
+  const batch=getBatch();
+  ctx.lineWidth=1.6;ctx.lineCap='round';ctx.lineJoin='round';
+  let pathOpen=false;
+
+  function flushPath(){{if(pathOpen){{ctx.stroke();pathOpen=false;}}}}
+  function startPath(x,y){{
+    flushPath();
+    ctx.beginPath();ctx.strokeStyle=getColor();ctx.moveTo(x,y);pathOpen=true;
+  }}
+
+  for(let i=0;i<batch&&idx<TOTAL;i++){{
+    const pt=PTS[idx++];
+    const nx=pt[0],ny=pt[1],cmd=pt[2];
+    const cx=toX(nx),cy=toY(ny);
+
+    if(cmd===0){{           // STITCH
+      stitchCnt++;
+      if(prevX!==null&&!inJump){{
+        if(!pathOpen)startPath(prevX,prevY);
+        ctx.lineTo(cx,cy);
+      }}else{{
+        flushPath();
+      }}
+      prevX=cx;prevY=cy;inJump=false;
+    }}else if(cmd===1){{    // JUMP
+      flushPath();prevX=cx;prevY=cy;inJump=true;
+    }}else if(cmd===2){{    // COLOR_CHANGE
+      flushPath();
+      colorIdx=Math.min(colorIdx+1,COLORS.length-1);
+      prevX=null;inJump=true;
+    }}
+  }}
+  flushPath();
+  drawNeedle(prevX,prevY);
+  updateUI();
+
+  if(idx>=TOTAL){{
+    running=false;
+    drawNeedle(null,null);
+    const btn=document.getElementById('btnPlay');
+    btn.textContent='✓ Completo';btn.disabled=true;
+    updateUI();return;
+  }}
+  raf=requestAnimationFrame(animate);
+}}
+
+function reset(){{
+  if(raf)cancelAnimationFrame(raf);
+  running=false;idx=0;colorIdx=0;prevX=null;prevY=null;inJump=true;stitchCnt=0;
+  ctx.fillStyle='#fafaf8';ctx.fillRect(0,0,CW,CH);
+  nCtx.clearRect(0,0,CW,CH);
+  const btn=document.getElementById('btnPlay');
+  btn.textContent='&#9654; Iniciar';btn.disabled=false;
+  updateUI();
+  document.getElementById('pf').style.width='0%';
+}}
+
+document.getElementById('btnPlay').addEventListener('click',()=>{{
+  if(!running&&idx<TOTAL){{
+    running=true;
+    document.getElementById('btnPlay').textContent='&#9646;&#9646; Pausar';
+    animate();
+  }}else if(running){{
+    running=false;if(raf)cancelAnimationFrame(raf);
+    document.getElementById('btnPlay').textContent='&#9654; Continuar';
+  }}
+}});
+document.getElementById('btnReset').addEventListener('click',reset);
+updateUI();
+</script>
+</body>
+</html>"""
+
+
+# ---------------------------------------------------------------------------
 # Bordado a Máquina
 # ---------------------------------------------------------------------------
 
@@ -1584,12 +1778,17 @@ def _embroidery_step() -> None:
 
     with col_prev:
         if result.get("stitch_preview_png"):
-            tab_col, tab_st = st.tabs(["🎨 Colores", "🧵 Puntadas reales"])
+            tab_col, tab_st = st.tabs(["🎨 Colores", "🧵 Bordado animado"])
             with tab_col:
                 st.image(result["preview_png"], caption="Colores simplificados del diseño", use_container_width=True)
             with tab_st:
-                st.image(result["stitch_preview_png"], caption="Simulación de puntadas reales", use_container_width=True)
-                st.caption("Cada línea es una puntada individual, igual a como las bordará la máquina.")
+                anim = result.get("animation_data")
+                if anim and anim.get("pts"):
+                    html_anim = _build_embroidery_animation_html(anim)
+                    components.html(html_anim, height=600, scrolling=False)
+                else:
+                    st.image(result["stitch_preview_png"], caption="Simulación de puntadas reales", use_container_width=True)
+                    st.caption("Cada línea es una puntada individual, igual a como las bordará la máquina.")
         else:
             st.image(result["preview_png"], caption="Vista de colores simplificada", use_container_width=True)
 
