@@ -6,8 +6,10 @@ from typing import Dict, Any, List, Tuple
 from etapa_01_nucleo.constantes import (
     GARMENT_TYPES,
     PAPER_FORMATS,
+    body_reference_cm,
     build_component_measurements,
     build_component_sketch,
+    default_length_cm,
 )
 
 
@@ -176,24 +178,58 @@ def compute_pattern_matrix(
         ])
 
     elif garment_type == "vestido":
-        w_dress = max(quarter_chest, quarter_hip + 6.0 + flare_extra)
-        h_dress = max(82.0, length + 26.0)
+        ref = body_reference_cm(measurements)
+        largo_cat = tech_sketch.get("largo_categoria", "cadera")
+        if tech_sketch.get("largo_vestido_cm"):
+            h_dress = float(tech_sketch["largo_vestido_cm"])
+        elif largo_cat in ("midi", "largo"):
+            h_dress = default_length_cm(measurements, "vestido", largo_cat)
+        else:
+            h_dress = max(82.0, length + 26.0)
+        strapless = escote == "corazon"
+        top_drop = 10.0 if strapless else 0.0   # el cuerpo strapless parte bajo el hombro
+        h_piece = h_dress - top_drop
+        waist_frac = max(0.15, min(0.6, (ref["talle"] - top_drop) / max(1.0, h_piece)))
+        hip_frac = max(waist_frac + 0.05, min(0.8, (ref["talle"] + 20.0 - top_drop) / max(1.0, h_piece)))
+        hem_extra = {"evase": 12.0, "oversize": 7.0, "recta": 3.0, "ajustada": 1.0}.get(silueta, 3.0)
+        if largo_cat == "cadera" and not tech_sketch.get("largo_vestido_cm"):
+            hem_extra = 6.0 + flare_extra   # vestido corto: mismo ancho de ruedo que antes
+        w_dress = max(quarter_chest, quarter_hip + hem_extra)
+        hip_w_frac = min(1.0, (quarter_hip + 1.0) / w_dress)
+        quarter_waist = (measurements["cintura"] + ease) / 4.0
+        chest_w_frac = min(1.0, (quarter_chest + 0.5) / w_dress)
+        waist_w_frac = min(1.0, (quarter_waist + (1.0 if silueta == "ajustada" else 3.0)) / w_dress)
+        slit_note = " · MARCAR ABERTURA" if tech_sketch.get("tiene_abertura") else ""
+        common = {"waist_frac": round(waist_frac, 3), "hip_frac": round(hip_frac, 3),
+                  "hip_w_frac": round(hip_w_frac, 3), "chest_w_frac": round(chest_w_frac, 3),
+                  "waist_w_frac": round(waist_w_frac, 3), "strapless": strapless}
         pieces.append({
             "id": "vestido-del",
-            "nombre": "VESTIDO DELANTERO",
+            "nombre": "VESTIDO DELANTERO" + slit_note,
             "width_cm": round(w_dress, 1),
-            "height_cm": round(h_dress, 1),
+            "height_cm": round(h_piece, 1),
             "cut_qty": "Cortar 1 al lomo",
             "type": "dress-front",
+            **common,
         })
         pieces.append({
             "id": "vestido-esp",
             "nombre": "CUERPO ESPALDA (x2)",
             "width_cm": round(w_dress - 1.0, 1),
-            "height_cm": round(h_dress, 1),
+            "height_cm": round(h_piece, 1),
             "cut_qty": "Cortar 2 (cierre centro)",
             "type": "dress-back",
+            **common,
         })
+        if strapless:
+            pieces.append({
+                "id": "tirantes",
+                "nombre": "TIRANTES (x2)",
+                "width_cm": 4.0,
+                "height_cm": 40.0,
+                "cut_qty": "Cortar 2 al hilo (ajustar largo en prueba)",
+                "type": "strap",
+            })
         if has_sleeves:
             pieces.append({
                 "id": "manga-vestido",
@@ -255,7 +291,13 @@ def compute_pattern_matrix(
         })
 
     elif garment_type == "falda":
-        skirt_len = max(46.0, length - 4.0)
+        largo_cat = tech_sketch.get("largo_categoria", "cadera")
+        if tech_sketch.get("largo_falda_cm"):
+            skirt_len = float(tech_sketch["largo_falda_cm"])
+        elif largo_cat in ("midi", "largo"):
+            skirt_len = default_length_cm(measurements, "falda", largo_cat)
+        else:
+            skirt_len = max(46.0, length - 4.0)
         panel_w = quarter_hip + 4.5 + flare_extra
         pieces.append({
             "id": "falda-del",
@@ -372,10 +414,27 @@ def get_piece_polygon_points_cm(piece: Dict[str, Any], tech_sketch: Dict[str, An
             )
         return cap_points + [(w - cuff_inset, h), (cuff_inset, h)]
     elif ptype in ("dress-front", "dress-back"):
+        waist_y = h * piece.get("waist_frac", 0.38)
+        waist_w = w * piece.get("waist_w_frac", 0.66 if silueta == "ajustada" else 0.74)
+        chest_w = w * piece.get("chest_w_frac", 0.82)
+        hip_pt = []
+        if "hip_frac" in piece:
+            hip_pt = [(w * piece.get("hip_w_frac", 0.9), h * piece["hip_frac"])]
+        if piece.get("strapless"):
+            # Cuerpo strapless / escote corazón: parte en el busto, sin hombros
+            if ptype == "dress-front":
+                top = [(0.0, h * 0.045), (w * 0.2, h * 0.012), (w * 0.42, 0.0),
+                       (w * 0.62, h * 0.01), (chest_w, h * 0.03)]
+            else:
+                top = [(0.0, h * 0.05), (chest_w, h * 0.03)]
+            return top + [(waist_w, waist_y)] + hip_pt + [(w, h), (0.0, h)]
         neck_w = w * 0.24
         neck_d = h * 0.03 if ptype == "dress-back" else (h * 0.16 if escote == "v" else h * 0.09)
-        waist_w = w * 0.66 if silueta == "ajustada" else w * 0.74
-        return [(0.0, neck_d), (neck_w, 0.0), (w * 0.74, h * 0.03), (w * 0.82, h * 0.22), (waist_w, h * 0.38), (w, h), (0.0, h)]
+        armhole_y = min(h * 0.22, waist_y * 0.58)
+        return [(0.0, neck_d), (neck_w, 0.0), (w * 0.74, h * 0.03), (chest_w, armhole_y),
+                (waist_w, waist_y)] + hip_pt + [(w, h), (0.0, h)]
+    elif ptype == "strap":
+        return [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]
     elif ptype in ("pant-front", "pant-back", "palazzo-front", "palazzo-back"):
         crotch_y = h * 0.28
         is_back = ptype in ("pant-back", "palazzo-back")

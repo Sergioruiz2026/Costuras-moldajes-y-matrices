@@ -20,9 +20,9 @@ GARMENT_TYPES: Dict[str, Dict[str, str]] = {
         "descripcion": "Top sin mangas con delanteros cruzados y bajo asimétrico.",
     },
     "vestido": {
-        "nombre": "Vestido Corte A",
+        "nombre": "Vestido",
         "icono": "👗",
-        "descripcion": "Cuerpo entallado, falda evasé y opción de corte princesa.",
+        "descripcion": "Corto, midi o largo; evasé, recto o ajustado; con o sin mangas, strapless y abertura.",
     },
     "pantalon": {
         "nombre": "Pantalón Recto",
@@ -166,3 +166,50 @@ def build_component_measurements(
             sketch["largo_exterior_pantalon_cm"]
         )
     return measurements
+
+
+# ---------------------------------------------------------------------------
+# Largos de vestido y falda según la categoría detectada o elegida
+# ---------------------------------------------------------------------------
+
+ESCOTE_LABELS: Dict[str, str] = {
+    "redondo": "redondo",
+    "v": "en V",
+    "camisero": "camisero",
+    "alto": "alto",
+    "halter": "halter",
+    "corazon": "corazón / strapless",
+}
+
+LENGTH_OPTIONS: Dict[str, str] = {
+    "cadera": "Corto (sobre la rodilla)",
+    "midi": "Midi (bajo la rodilla)",
+    "largo": "Largo (al tobillo)",
+}
+
+
+def body_reference_cm(measurements: Dict[str, float]) -> Dict[str, float]:
+    """Talle (hombro→cintura) y cintura→suelo estimados desde las medidas base."""
+    talle = round(measurements.get("espalda", 39.0) * 1.08, 1)
+    cintura_suelo = round(measurements.get("entrepierna", 78.0) + 26.0, 1)
+    return {"talle": talle, "cintura_suelo": cintura_suelo}
+
+
+def default_length_cm(
+    measurements: Dict[str, float], garment: str, largo_cat: str
+) -> float:
+    """Largo sugerido de vestido (desde el hombro) o falda (desde la cintura)."""
+    ref = body_reference_cm(measurements)
+    if garment == "vestido":
+        if largo_cat == "largo":
+            return round(ref["talle"] + ref["cintura_suelo"] - 3.0, 1)
+        if largo_cat == "midi":
+            return round(ref["talle"] + ref["cintura_suelo"] * 0.70, 1)
+        return round(max(82.0, measurements.get("largo_prenda", 65.0) + 26.0), 1)
+    if garment == "falda":
+        if largo_cat == "largo":
+            return round(ref["cintura_suelo"] - 3.0, 1)
+        if largo_cat == "midi":
+            return round(ref["cintura_suelo"] * 0.70, 1)
+        return round(max(46.0, measurements.get("largo_prenda", 65.0) - 4.0), 1)
+    return round(measurements.get("largo_prenda", 65.0), 1)

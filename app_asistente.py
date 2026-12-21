@@ -16,9 +16,12 @@ import streamlit.components.v1 as components
 
 from etapa_01_nucleo.constantes import (
     DEFAULT_TECH_SKETCH,
+    ESCOTE_LABELS,
     GARMENT_TYPES,
+    LENGTH_OPTIONS,
     PAPER_FORMATS,
     STANDARD_SIZES,
+    default_length_cm,
 )
 from etapa_02_vision_bosquejo.analizador_imagen import (
     analyze_image_and_build_sketch,
@@ -1022,7 +1025,11 @@ def _sketch_step() -> None:
         # Silueta
         if selected == "vestido":
             siluetas = {"Evasé": "evase", "Recto": "recta", "Ajustado": "ajustada", "Amplio": "oversize"}
-            choice = st.radio("Corte del vestido", list(siluetas), horizontal=True, key="vestido_sil")
+            current_sil = next(
+                (i for i, v in enumerate(siluetas.values()) if v == sketch.get("silueta")), 0
+            )
+            choice = st.radio("Corte del vestido", list(siluetas), index=current_sil,
+                              horizontal=True, key="vestido_sil")
             sketch["silueta"] = siluetas[choice]
         elif selected not in ("bolso", "delantal", "terno", "conjunto"):
             opts_sil = ["recta", "ajustada", "evase", "oversize"]
@@ -1034,12 +1041,15 @@ def _sketch_step() -> None:
 
         # Escote / manga
         if selected in ("polera", "camisa", "vestido", "chaqueta", "chaleco"):
-            opts_esc = ["redondo", "v", "camisero", "alto", "halter"]
+            opts_esc = ["redondo", "v", "camisero", "alto", "halter", "corazon"]
+            if sketch.get("escote") not in opts_esc:
+                sketch["escote"] = "redondo"
             opts_man = ["sin_mangas", "corta", "tres_cuartos", "larga", "abullonada"]
             c1, c2 = st.columns(2)
             sketch["escote"] = c1.selectbox(
                 "Escote", opts_esc,
                 index=opts_esc.index(sketch.get("escote", "redondo")),
+                format_func=lambda k: ESCOTE_LABELS.get(k, k),
                 key="escote_sel",
             )
             sketch["manga"] = c2.selectbox(
@@ -1047,6 +1057,22 @@ def _sketch_step() -> None:
                 index=opts_man.index(sketch.get("manga", "larga")),
                 key="manga_sel",
             )
+
+        # Largo de vestido / falda (corto, midi, largo)
+        if selected in ("vestido", "falda"):
+            opts_len = list(LENGTH_OPTIONS)
+            if sketch.get("largo_categoria") not in opts_len:
+                sketch["largo_categoria"] = "cadera" if selected == "falda" else "midi"
+            new_len = st.selectbox(
+                "Largo", opts_len,
+                index=opts_len.index(sketch["largo_categoria"]),
+                format_func=lambda k: LENGTH_OPTIONS[k],
+                key=f"largo_sel_{selected}",
+            )
+            if new_len != sketch.get("largo_categoria"):
+                sketch.pop("largo_vestido_cm", None)
+                sketch.pop("largo_falda_cm", None)
+            sketch["largo_categoria"] = new_len
 
         # Opciones adicionales
         opts_grid = st.columns(2)
@@ -1056,6 +1082,9 @@ def _sketch_step() -> None:
             idx += 1
         if selected in ("vestido", "falda", "pantalon", "short", "bolso"):
             sketch["tiene_cierre"] = opts_grid[idx % 2].checkbox("Cierre", value=bool(sketch.get("tiene_cierre")), key="cb_cier")
+            idx += 1
+        if selected in ("vestido", "falda"):
+            sketch["tiene_abertura"] = opts_grid[idx % 2].checkbox("Abertura (tajo)", value=bool(sketch.get("tiene_abertura")), key="cb_abert")
             idx += 1
         if selected in ("camisa", "chaqueta", "chaleco", "pantalon", "short", "delantal", "bolso"):
             sketch["tiene_bolsillos"] = opts_grid[idx % 2].checkbox("Bolsillos", value=bool(sketch.get("tiene_bolsillos")), key="cb_bols")
@@ -1137,6 +1166,28 @@ def _measurements_step() -> None:
         st.warning("⚠ Cintura igual o mayor que busto/cadera — revisa los datos.", icon="⚠️")
     if 0 < measurements.get("largo_manga", 0) < 15:
         st.warning("⚠ Largo de manga muy corto. Confirma la medida.", icon="⚠️")
+
+    # Largo del vestido / falda según el largo elegido en el bosquejo
+    garment_now = st.session_state.garment_type
+    if garment_now in ("vestido", "falda"):
+        sk = st.session_state.tech_sketch
+        key_len = "largo_vestido_cm" if garment_now == "vestido" else "largo_falda_cm"
+        cat = sk.get("largo_categoria", "midi")
+        suggested = default_length_cm(measurements, garment_now, cat)
+        st.markdown("#### Largo de la prenda")
+        lc1, lc2 = st.columns([2, 3])
+        sk[key_len] = lc1.number_input(
+            "Largo del vestido (cm)" if garment_now == "vestido" else "Largo de la falda (cm)",
+            30.0, 200.0, float(sk.get(key_len, suggested)), step=0.5,
+            key=f"inp_{key_len}",
+        )
+        lc2.caption(
+            f"{LENGTH_OPTIONS.get(cat, cat)} · sugerido {suggested:.1f} cm "
+            + ("medido desde el hombro alto hasta el ruedo." if garment_now == "vestido"
+               else "medido desde la cintura hasta el ruedo.")
+            + (" El cuerpo strapless se corta 10 cm bajo el hombro y lleva tirantes aparte."
+               if garment_now == "vestido" and sk.get("escote") == "corazon" else "")
+        )
 
     # Largos independientes para conjunto
     if st.session_state.garment_type == "conjunto":

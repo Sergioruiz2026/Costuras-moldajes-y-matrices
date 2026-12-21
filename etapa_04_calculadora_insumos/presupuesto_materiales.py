@@ -6,6 +6,7 @@ from etapa_01_nucleo.constantes import (
     GARMENT_TYPES,
     build_component_measurements,
     build_component_sketch,
+    default_length_cm,
 )
 
 
@@ -102,6 +103,13 @@ def calculate_materials(
             interfacing, buttons = 0.25, 0
     elif garment_type == "vestido":
         base_fabric = (len_m * 1.85 + sleeve_m * 0.6 + 0.35 + sil_extra + pleat_extra) * width_factor
+        largo_cat = tech_sketch.get("largo_categoria", "cadera")
+        if tech_sketch.get("largo_vestido_cm") or largo_cat in ("midi", "largo"):
+            # Vestido midi/largo: la tela depende del largo real del vestido
+            dress_m = float(tech_sketch.get("largo_vestido_cm") or
+                            default_length_cm(measurements, "vestido", largo_cat)) / 100.0
+            base_fabric = max(base_fabric, (dress_m * 1.25 + sleeve_m * 0.6 + 0.25
+                                            + sil_extra * 2 + pleat_extra) * width_factor)
         interfacing = 0.35
         buttons = 5 if tech_sketch.get("tiene_botones") else 1
         zipper, zipper_desc, spools = 1, "1 cierre invisible 50 cm", 2
@@ -117,6 +125,11 @@ def calculate_materials(
         interfacing, buttons, zipper, zipper_desc, spools = 0.3, 1, 1, "1 cierre pantalón", 2
     elif garment_type == "falda":
         base_fabric = (len_m * 1.4 + 0.3 + sil_extra + pleat_extra) * width_factor
+        largo_cat = tech_sketch.get("largo_categoria", "cadera")
+        if tech_sketch.get("largo_falda_cm") or largo_cat in ("midi", "largo"):
+            skirt_m = float(tech_sketch.get("largo_falda_cm") or
+                            default_length_cm(measurements, "falda", largo_cat)) / 100.0
+            base_fabric = max(base_fabric, (skirt_m * 1.3 + 0.3 + sil_extra * 2 + pleat_extra) * width_factor)
         interfacing = 0.25
         buttons = 4 if tech_sketch.get("tiene_botones") else 1
         zipper, zipper_desc = 1, "1 cierre invisible 20 cm"

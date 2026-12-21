@@ -22,7 +22,7 @@ from etapa_03_motor_matriz.exportador_impresion import (
     generate_printable_pdf_bytes,
     render_matrix_svg,
 )
-from etapa_03_motor_matriz.patronaje_2d import compute_pattern_matrix
+from etapa_03_motor_matriz.patronaje_2d import compute_pattern_matrix, get_piece_polygon_points_cm
 from etapa_04_calculadora_insumos.presupuesto_materiales import calculate_materials
 from app_asistente import _adapt_sketch_to_garment
 
@@ -349,6 +349,84 @@ class PatternMatrixTests(unittest.TestCase):
         self.assertEqual(result["componentes"], ensemble["componentes"])
         self.assertAlmostEqual(result["total_fabric"], sum(x["total_fabric"] for x in individual))
         self.assertAlmostEqual(result["total_cost"], sum(x["total_cost"] for x in individual))
+
+
+def _photo_scene(kind: str) -> bytes:
+    """Foto sintética: persona con piel sobre fondo de jardín y suelo de piedra."""
+    import numpy as np
+    from PIL import ImageFilter
+    rng = np.random.default_rng(0)
+    bg = (rng.random((400, 300, 3)) * 80 + np.array([60, 110, 70])).astype(np.uint8)
+    image = Image.fromarray(bg).filter(ImageFilter.GaussianBlur(2))
+    draw = ImageDraw.Draw(image)
+    skin = (214, 160, 130)
+    draw.rectangle((0, 330, 300, 400), fill=(190, 180, 165))
+    draw.ellipse((132, 20, 168, 62), fill=skin)
+    draw.rectangle((143, 58, 157, 75), fill=skin)
+    draw.polygon([(118, 75), (182, 75), (186, 190), (114, 190)], fill=skin)
+    draw.polygon([(118, 78), (104, 180), (112, 182), (124, 90)], fill=skin)
+    draw.polygon([(182, 78), (196, 180), (188, 182), (176, 90)], fill=skin)
+    draw.polygon([(122, 190), (146, 190), (144, 380), (130, 380)], fill=skin)
+    draw.polygon([(154, 190), (178, 190), (170, 380), (156, 380)], fill=skin)
+    if kind == "vestido_largo":
+        draw.polygon([(120, 95), (180, 95), (184, 150), (176, 372), (124, 372), (116, 150)],
+                     fill=(150, 30, 45))
+    elif kind == "blusa_pantalon":
+        draw.polygon([(110, 76), (190, 76), (200, 150), (186, 152), (182, 195),
+                      (118, 195), (114, 152), (100, 150)], fill=(235, 235, 230))
+        draw.polygon([(118, 190), (182, 190), (176, 380), (154, 380), (150, 230),
+                      (146, 380), (124, 380)], fill=(40, 60, 140))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+class PhotoRecognitionTests(unittest.TestCase):
+    def test_photo_of_long_dress_is_recognised_as_long_sleeveless_dress(self):
+        sketch, contour = analyze_image_and_build_sketch(_photo_scene("vestido_largo"), "camisa")
+        self.assertEqual(sketch["prenda"], "vestido")
+        self.assertEqual(sketch["largo_categoria"], "largo")
+        self.assertEqual(sketch["manga"], "sin_mangas")
+        self.assertEqual(sketch.get("origen_analisis"), "foto")
+        self.assertIsNotNone(contour)
+
+    def test_photo_with_blouse_and_trousers_proposes_an_outfit(self):
+        sketch, _ = analyze_image_and_build_sketch(_photo_scene("blusa_pantalon"), "camisa")
+        self.assertEqual(sketch["prenda"], "conjunto")
+        self.assertEqual(sketch["componentes"], ["camisa", "pantalon"])
+
+    def test_long_dress_pattern_uses_floor_length_and_strapless_adds_straps(self):
+        measurements = dict(STANDARD_SIZES["M"])
+        short = compute_pattern_matrix("vestido", measurements, 1.0, "carta",
+                                       {"silueta": "ajustada", "escote": "redondo",
+                                        "manga": "sin_mangas", "largo_categoria": "cadera"})
+        long_ = compute_pattern_matrix("vestido", measurements, 1.0, "carta",
+                                       {"silueta": "ajustada", "escote": "corazon",
+                                        "manga": "sin_mangas", "largo_categoria": "largo"})
+        short_front = next(p for p in short["pieces"] if p["id"] == "vestido-del")
+        long_front = next(p for p in long_["pieces"] if p["id"] == "vestido-del")
+        self.assertGreater(long_front["height_cm"], short_front["height_cm"] + 35)
+        self.assertIn("tirantes", [p["id"] for p in long_["pieces"]])
+        # el ancho de busto del molde cubre un cuarto del contorno con holgura
+        points = get_piece_polygon_points_cm(long_front, {"silueta": "ajustada"})
+        quarter_chest = (measurements["pecho"] + measurements["holgura"]) / 4
+        self.assertGreaterEqual(max(x for x, y in points if y < 10), quarter_chest)
+
+    def test_confirmed_dress_length_is_used_as_is(self):
+        matrix = compute_pattern_matrix(
+            "vestido", dict(STANDARD_SIZES["M"]), 1.0, "a4",
+            {"silueta": "recta", "escote": "redondo", "manga": "corta",
+             "largo_categoria": "midi", "largo_vestido_cm": 120.0},
+        )
+        front = next(p for p in matrix["pieces"] if p["id"] == "vestido-del")
+        self.assertEqual(front["height_cm"], 120.0)
+
+    def test_sweetheart_dress_sketch_draws_straps_and_no_round_neck(self):
+        svg = render_flat_sketch_svg({"prenda": "vestido", "silueta": "ajustada",
+                                      "escote": "corazon", "manga": "sin_mangas",
+                                      "largo_categoria": "largo", "tiene_abertura": True})
+        self.assertIn("M 96,58 L 98,24", svg)
+        self.assertNotIn("Q 110,48 128,32", svg)
 
 
 if __name__ == "__main__":

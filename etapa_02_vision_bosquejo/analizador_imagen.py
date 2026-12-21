@@ -5,6 +5,10 @@ escote, largo de mangas y detalles estructurales.
 import io
 from typing import Dict, Any, List, Tuple, Optional
 from etapa_01_nucleo.constantes import DEFAULT_TECH_SKETCH, GARMENT_TYPES
+from etapa_02_vision_bosquejo.analizador_foto import (
+    analyze_garment_photo,
+    is_photo_with_background,
+)
 
 try:
     import pymupdf
@@ -128,6 +132,33 @@ def _trim_dark_screen_bars(image):
     return image.crop((0, top_px, width, height - bottom_px))
 
 
+def _sketch_from_photo(photo: Dict[str, Any], fallback_garment: str) -> Tuple[Dict[str, Any], Optional[bytes]]:
+    """Convierte el resultado del análisis de foto en el bosquejo técnico."""
+    prenda = photo["prenda"]
+    silueta = photo["silueta"]
+    detected = dict(DEFAULT_TECH_SKETCH)
+    detected.update({
+        "prenda": prenda,
+        "alternativas_prenda": photo["alternativas_prenda"],
+        "silueta": silueta,
+        "escote": photo["escote"],
+        "manga": photo["manga"] if prenda not in ("pantalon", "falda", "short", "pantalon_palazzo") else "sin_mangas",
+        "largo_categoria": photo["largo_categoria"],
+        "tiene_pinzas": prenda in ("vestido", "falda", "camisa", "pantalon") and silueta != "oversize",
+        "corte_princesa": prenda == "vestido" and silueta in ("ajustada", "evase"),
+        "tiene_botones": prenda in ("camisa", "chaqueta"),
+        "tiene_cierre": prenda in ("vestido", "pantalon", "falda", "short", "pantalon_palazzo"),
+        "tiene_bolsillos": prenda in ("pantalon", "chaqueta", "short"),
+        "tiene_pliegues": prenda == "falda" and silueta == "evase",
+        "tiene_abertura": photo.get("tiene_abertura", False),
+        "componentes": photo.get("componentes", []),
+        "resumen_analisis": photo["resumen_foto"] + " Revisa y corrige lo que no coincida.",
+        "confianza": photo["confianza"],
+        "origen_analisis": "foto",
+    })
+    return detected, photo.get("_contour_png")
+
+
 def analyze_image_and_build_sketch(
     image_bytes: Optional[bytes],
     fallback_garment: str,
@@ -144,7 +175,17 @@ def analyze_image_and_build_sketch(
 
     try:
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        img = _trim_dark_screen_bars(img).convert("L")
+        img = _trim_dark_screen_bars(img)
+
+        # Fotos reales (persona con la prenda sobre un fondo con paisaje, tienda,
+        # etc.): se reconoce la prenda por su color y su posición en el cuerpo.
+        # Los dibujos y fotos de producto sobre fondo liso siguen el análisis de silueta.
+        if is_photo_with_background(img):
+            photo = analyze_garment_photo(img)
+            if photo is not None:
+                return _sketch_from_photo(photo, fallback_garment)
+
+        img = img.convert("L")
         img_resized = ImageOps.contain(img, (240, 300))
 
         pixels = list(img_resized.getdata())

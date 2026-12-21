@@ -130,10 +130,37 @@ def render_flat_sketch_svg(sketch: Dict[str, Any]) -> str:
                 'fill="#FCF9F4" stroke="#1E1B18" stroke-width="1.7"/>'
             )
 
-        if prenda == "vestido":
-            dress_hem_half_w = max(
-                hem_half_w, 60 if largo_cat in ("midi", "largo") else 54
+        if prenda == "vestido" and escote == "corazon":
+            # Vestido strapless / escote corazón con tirantes finos
+            dress_hem_half_w = {"ajustada": 40, "recta": 48, "oversize": 58}.get(
+                silueta, max(hem_half_w, 60 if largo_cat in ("midi", "largo") else 54)
             )
+            hip_half_w = min(dress_hem_half_w, waist_half_w + 8)
+            parts.append(
+                '<path d="M 96,58 L 98,24 M 124,58 L 122,24" fill="none" '
+                'stroke="#1E1B18" stroke-width="1.6"/>'
+            )
+            parts.append(
+                f'<path d="M {110 - chest_half_w + 6},62 Q 92,44 110,60 Q 128,44 {110 + chest_half_w - 6},62 '
+                f'L {110 + waist_half_w},104 L {110 + hip_half_w},132 '
+                f'L {110 + dress_hem_half_w},{hem_y} L {110 - dress_hem_half_w},{hem_y} '
+                f'L {110 - hip_half_w},132 L {110 - waist_half_w},104 Z" '
+                'fill="#FFFFFF" stroke="#1E1B18" stroke-width="1.8"/>'
+            )
+            parts.append(
+                f'<line x1="{110 - waist_half_w}" y1="104" x2="{110 + waist_half_w}" '
+                'y2="104" stroke="#8C3B2B" stroke-width="1.4"/>'
+            )
+            if sketch.get("tiene_abertura"):
+                slit_x = 110 + dress_hem_half_w * 0.45
+                parts.append(
+                    f'<path d="M {slit_x:.0f},{hem_y} L {slit_x - 2:.0f},{hem_y - (hem_y - 132) * 0.55:.0f}" '
+                    'fill="none" stroke="#8C3B2B" stroke-width="1.5"/>'
+                )
+        elif prenda == "vestido":
+            dress_hem_half_w = {"ajustada": 44, "recta": 50}.get(silueta, max(
+                hem_half_w, 60 if largo_cat in ("midi", "largo") else 54
+            )) if largo_cat in ("midi", "largo") else max(hem_half_w, 54)
             parts.append(
                 f'<path d="M 92,32 L {110 - chest_half_w + 4},38 L {110 - chest_half_w},72 '
                 f'L {110 - waist_half_w},104 L {110 - dress_hem_half_w},{hem_y} '
@@ -153,6 +180,11 @@ def render_flat_sketch_svg(sketch: Dict[str, Any]) -> str:
                 'fill="#FFFFFF" stroke="#1E1B18" stroke-width="1.8"/>'
             )
 
+        if prenda == "vestido" and escote != "corazon" and sketch.get("tiene_abertura"):
+            parts.append(
+                f'<path d="M 128,{hem_y} L 126,{hem_y - 40}" fill="none" stroke="#8C3B2B" stroke-width="1.5"/>'
+            )
+
         if prenda == "chaleco":
             parts.append('<path d="M 92,37 L 110,73 L 128,37 M 110,73 L 110,166" fill="none" stroke="#8C3B2B" stroke-width="1.5"/>')
             parts.append('<path d="M 70,55 Q 82,61 84,82 M 150,55 Q 138,61 136,82" fill="none" stroke="#5C5146" stroke-width="1.3"/>')
@@ -160,7 +192,11 @@ def render_flat_sketch_svg(sketch: Dict[str, Any]) -> str:
             parts.append('<path d="M 92,32 L 83,52 L 103,67 L 110,43 L 117,67 L 137,52 L 128,32" fill="#EFE7DB" stroke="#1E1B18" stroke-width="1.5"/>')
             parts.append('<line x1="110" y1="57" x2="110" y2="177" stroke="#5C5146" stroke-width="1.2"/>')
 
-        if escote == "v":
+        if escote == "corazon" and prenda == "vestido":
+            pass  # el escote ya forma parte del contorno
+        elif escote == "corazon":
+            parts.append('<path d="M 92,34 Q 100,52 110,58 Q 120,52 128,34" fill="none" stroke="#1E1B18" stroke-width="1.8"/>')
+        elif escote == "v":
             parts.append('<path d="M 92,32 L 110,68 L 128,32" fill="none" stroke="#1E1B18" stroke-width="1.8"/>')
         elif escote == "camisero" or prenda == "chaqueta":
             parts.append('<path d="M 92,32 L 110,56 L 128,32" fill="#FCF9F4" stroke="#1E1B18" stroke-width="1.6"/>')
