@@ -3,6 +3,7 @@
 Rediseño profesional: tabs, stepper, CSS con variables, responsive.
 Toda la lógica de negocio permanece intacta; solo cambia presentación.
 """
+import base64
 import hashlib
 import json
 import os
@@ -1205,6 +1206,98 @@ def _measurements_step() -> None:
         )
 
 
+def _pdf_pages_as_print_html(pdf_bytes: bytes) -> str:
+    """Convierte cada hoja del PDF en SVG vectorial con su tamaño real en cm.
+    Imprimir este HTML conserva la escala 1:1 y, a diferencia del visor de PDF,
+    el navegador permite lanzar la impresión desde la propia página."""
+    import pymupdf
+
+    pages = []
+    size_css = "21.59cm 27.94cm"
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+        for index, page in enumerate(doc):
+            w_cm = page.rect.width / 72 * 2.54
+            h_cm = page.rect.height / 72 * 2.54
+            if index == 0:
+                size_css = f"{w_cm:.2f}cm {h_cm:.2f}cm"
+            svg = page.get_svg_image(text_as_path=True)
+            pages.append(
+                f'<div class="pg" style="width:{w_cm:.2f}cm;height:{h_cm:.2f}cm">{svg}</div>'
+            )
+    return (
+        "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Molde 1:1</title>"
+        f"<style>@page{{size:{size_css};margin:0}}html,body{{margin:0;padding:0;background:#fff}}"
+        ".pg{overflow:hidden;page-break-after:always;break-after:page}"
+        ".pg:last-child{page-break-after:auto;break-after:auto}"
+        ".pg svg{display:block;width:100%;height:100%}</style></head><body>"
+        + "".join(pages) + "</body></html>"
+    )
+
+
+def _render_print_controls(pdf_bytes: bytes, key: str) -> None:
+    """Botón que abre el cuadro de impresión del navegador con el molde 1:1, sin
+    descargar nada. Alternativa: abrir el PDF en una pestaña nueva."""
+    pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
+    try:
+        print_html = _pdf_pages_as_print_html(pdf_bytes)
+    except Exception:
+        print_html = ""
+    html_b64 = base64.b64encode(print_html.encode("utf-8")).decode("ascii")
+    html_print = f"""
+<div style="font-family:system-ui,sans-serif;display:flex;gap:10px;flex-wrap:wrap">
+  <button id="pr_{key}" style="flex:1;min-width:180px;padding:11px 14px;border:none;border-radius:8px;
+     background:#8C1D2C;color:#fff;font-weight:700;font-size:14px;cursor:pointer">
+     🖨 Imprimir molde</button>
+  <button id="op_{key}" style="flex:1;min-width:180px;padding:11px 14px;border:1px solid #8C1D2C;
+     border-radius:8px;background:#fff;color:#8C1D2C;font-weight:600;font-size:14px;cursor:pointer">
+     Abrir PDF en pestaña nueva</button>
+</div>
+<p id="msg_{key}" style="font:12px system-ui,sans-serif;color:#6b5f55;margin:8px 2px 0"></p>
+<script>
+(function() {{
+  function fromB64(b64, type) {{
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return URL.createObjectURL(new Blob([bytes], {{type: type}}));
+  }}
+  const pdfUrl = fromB64("{pdf_b64}", "application/pdf");
+  const htmlB64 = "{html_b64}";
+  const msg = document.getElementById("msg_{key}");
+  function openTab() {{
+    const w = window.open(pdfUrl, "_blank");
+    msg.textContent = w ? "PDF abierto en otra pestaña: imprime con Ctrl+P a escala 100 % (tamaño real)."
+                        : "El navegador bloqueó la ventana. Usa «Descargar PDF» e imprímelo desde el archivo.";
+  }}
+  document.getElementById("pr_{key}").onclick = function() {{
+    if (!htmlB64) {{ openTab(); return; }}
+    msg.textContent = "Preparando las hojas…";
+    let frame = document.getElementById("frame_{key}");
+    if (frame) frame.remove();
+    frame = document.createElement("iframe");
+    frame.id = "frame_{key}";
+    frame.style.cssText = "position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0";
+    frame.onload = function() {{
+      setTimeout(function() {{
+        try {{
+          frame.contentWindow.focus();
+          frame.contentWindow.print();
+          msg.textContent = "Si no se abrió el cuadro de impresión, usa «Abrir PDF en pestaña nueva». "
+                          + "Imprime a escala 100 % / tamaño real y mide el cuadrado de 5 × 5 cm.";
+        }} catch (e) {{
+          openTab();
+        }}
+      }}, 300);
+    }};
+    frame.src = fromB64(htmlB64, "text/html");
+    document.body.appendChild(frame);
+  }};
+  document.getElementById("op_{key}").onclick = openTab;
+}})();
+</script>
+"""
+    components.html(html_print, height=92)
+
 # ---------------------------------------------------------------------------
 # Paso 4 — Molde
 # ---------------------------------------------------------------------------
@@ -1262,6 +1355,25 @@ def _pattern_step() -> None:
         mime="image/svg+xml",
     )
 
+    # Imprimir directamente desde la página (PDF 1:1 por hojas)
+    st.markdown("#### 🖨 Imprimir el molde")
+    pdf_bytes = generate_printable_pdf_bytes(
+        st.session_state.design_title,
+        st.session_state.selected_size,
+        st.session_state.seam_allowance,
+        matrix,
+        st.session_state.tech_sketch,
+    )
+    if pdf_bytes:
+        _render_print_controls(pdf_bytes, "molde")
+        st.caption(
+            f"{matrix['total_sheets']} hojas {PAPER_FORMATS[st.session_state.paper_format]['id'].upper()}. "
+            "Imprime a escala 100 % / tamaño real y verifica el cuadro de calibración con una regla "
+            "antes de unir las hojas."
+        )
+    else:
+        st.error("PDF no disponible. Verifica las dependencias en requirements.txt.")
+
 
 # ---------------------------------------------------------------------------
 # Paso 5 — Resultado
@@ -1296,6 +1408,7 @@ def _result_step() -> None:
                 type="primary",
                 use_container_width=True,
             )
+            _render_print_controls(pdf_bytes, "resultado")
             st.caption("Imprime al 100% / tamaño real. No ajustar a la página.")
         else:
             st.error("PDF no disponible. Verifica las dependencias en requirements.txt.")
