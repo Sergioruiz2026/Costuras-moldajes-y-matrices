@@ -28,6 +28,7 @@ from etapa_02_vision_bosquejo.analizador_imagen import (
     analyze_image_and_build_sketch,
     prepare_uploaded_design_image,
 )
+from etapa_02_vision_bosquejo.analizador_ia import get_api_key
 from etapa_02_vision_bosquejo.render_bosquejo import render_flat_sketch_svg
 from etapa_03_motor_matriz.exportador_impresion import (
     generate_printable_pdf_bytes,
@@ -906,12 +907,19 @@ def _idea_step() -> None:
         if len(file_bytes) > MAX_UPLOAD_BYTES:
             st.error("El archivo supera 12 MB.")
         else:
+            api_key = get_api_key(st.secrets)
+            if api_key:
+                st.caption("🤖 Reconocimiento con IA activado: reconoce cualquier prenda, terno, "
+                           "conjunto o disfraz en fotos y dibujos.")
+            else:
+                st.caption("🔎 Reconocimiento local (sin IA). Para reconocer cualquier prenda o "
+                           "disfraz con IA, agrega ANTHROPIC_API_KEY en .streamlit/secrets.toml.")
             if st.button("Analizar imagen y proponer prenda", type="primary"):
-                with st.spinner("Analizando…"):
+                with st.spinner("Analizando con IA…" if api_key else "Analizando…"):
                     try:
                         img_b = prepare_uploaded_design_image(file_bytes, upload.name)
                         sketch, contour = analyze_image_and_build_sketch(
-                            img_b, st.session_state.garment_type
+                            img_b, st.session_state.garment_type, api_key=api_key
                         )
                     except ValueError as exc:
                         st.error(str(exc))
@@ -921,7 +929,20 @@ def _idea_step() -> None:
                         st.session_state.alternatives = sketch.get("alternativas_prenda", [sketch["prenda"]])
                         st.session_state.reference_preview = img_b
                         st.session_state.contour_preview = contour
-                        st.success("Análisis listo. Revisa el bosquejo en el paso 2.")
+                        if sketch.get("aviso_ia"):
+                            st.warning(sketch["aviso_ia"], icon="⚠️")
+                        nombre = GARMENT_TYPES.get(sketch["prenda"], {}).get("nombre", sketch["prenda"])
+                        piezas = ", ".join(
+                            GARMENT_TYPES[c]["nombre"] for c in sketch.get("componentes") or []
+                            if c in GARMENT_TYPES
+                        )
+                        st.success(
+                            f"Análisis listo: {nombre}" + (f" ({piezas})" if piezas else "")
+                            + ". Revisa el bosquejo en el paso 2."
+                        )
+                        if sketch.get("accesorios_sin_molde"):
+                            st.info("Sin molde en el sistema (hazlos aparte): "
+                                    + ", ".join(sketch["accesorios_sin_molde"]), icon="🧩")
         return
 
     # --- Galería de prendas ---

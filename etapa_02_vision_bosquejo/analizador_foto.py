@@ -58,6 +58,13 @@ def is_photo_with_background(image: Image.Image) -> bool:
     return close.mean() < 0.7
 
 
+def shows_a_person(image: Image.Image) -> bool:
+    """True si hay piel visible (cara, manos): es una foto de alguien vistiendo
+    la prenda aunque el fondo sea liso (estudio, pared, catálogo)."""
+    small = np.asarray(image.convert("RGB").resize((120, 160)), dtype=float)
+    return _skin_mask(small).mean() >= 0.006
+
+
 def _row_extent(mask: np.ndarray, y: int) -> Tuple[int, int, int]:
     """(x_min, x_max, ancho) de la fila; ancho 0 si vacía."""
     xs = np.flatnonzero(mask[y])
@@ -166,6 +173,7 @@ def _describe(garment: np.ndarray, rgb: np.ndarray, skin_all: np.ndarray,
     # Piel del cuerpo: solo la que toca la prenda o está justo sobre ella (cara)
     near = _ndi.binary_dilation(garment, iterations=4)
     skin_lab, n_skin = _ndi.label(skin_all)
+
     body_skin = np.zeros_like(skin_all)
     face_top = None
     if known_face is not None:
@@ -186,6 +194,12 @@ def _describe(garment: np.ndarray, rgb: np.ndarray, skin_all: np.ndarray,
         if un:
             sizes = np.bincount(ul.ravel())
             sizes[0] = 0
+            # Fondo color piel (pared beige, arena): enorme o tocando 2+ bordes
+            border_ids = [set(np.unique(ul[0, :])), set(np.unique(ul[:, 0])),
+                          set(np.unique(ul[:, -1]))]
+            for cand in range(1, un + 1):
+                if sum(cand in e for e in border_ids) >= 2 or sizes[cand] > 0.12 * h * w:
+                    sizes[cand] = 0
             lid = int(np.argmax(sizes))
             if sizes[lid] >= max(12, 0.002 * h * w):
                 face = ul == lid
@@ -282,32 +296,53 @@ def _describe(garment: np.ndarray, rgb: np.ndarray, skin_all: np.ndarray,
         silueta = "recta"
 
     # ---- Mangas: piel de brazos a los costados de la prenda ------------------
-    shoulder_y0 = g_top
-    shoulder_y1 = int(g_top + 0.16 * body_h)
-    arm_rows = 0
-    rows = 0
-    for y in range(shoulder_y0, min(h, shoulder_y1)):
+    max_arm = max(4, int(0.18 * w))
+    # Piel "sólida": sin motas sueltas de fondos con textura color piel
+    arm_skin = _ndi.binary_opening(skin_all, structure=np.ones((3, 3)))
+
+    def arm_beside(y: int, x_edge: int, step: int) -> bool:
+        """Franja de piel angosta pegada a la prenda que termina antes del borde
+        de la foto (un brazo). Si sigue hasta el borde es fondo color piel."""
+        x = x_edge + step
+        gap = 0
+        while 0 <= x < w and not arm_skin[y, x] and gap < 3:
+            x += step
+            gap += 1
+        run = 0
+        while 0 <= x < w and arm_skin[y, x]:
+            run += 1
+            x += step
+            if run > max_arm:
+                return False
+        return 3 <= run and 0 <= x < w
+
+    # Filas con brazo al costado; solo cuentan tramos de varias filas seguidas
+    # (un brazo es continuo; las motas del fondo no)
+    scan_end = min(h, g_top + max(4, int(0.30 * body_h)))
+    flags = []
+    for y in range(g_top, scan_end):
         x0, x1, width = _row_extent(garment, y)
-        if not width:
-            continue
-        rows += 1
-        left = body_skin[y, max(0, x0 - 14): x0].any()
-        right = body_skin[y, x1 + 1: min(w, x1 + 15)].any()
-        if left or right:
-            arm_rows += 1
-    arm_share = arm_rows / max(1, rows)
-    # ¿Desde qué altura se ve el brazo desnudo al costado? (hombro → sin mangas,
-    # más abajo → la manga lo cubre hasta ahí)
-    reach = max(4, int(0.30 * body_h))
-    first_arm = None
-    for y in range(g_top, min(h, g_top + reach)):
-        x0, x1, width = _row_extent(garment, y)
-        if not width:
-            continue
-        if body_skin[y, max(0, x0 - 14): x0].any() or body_skin[y, x1 + 1: min(w, x1 + 15)].any():
-            first_arm = y
-            break
-    if prenda in ("pantalon", "short", "pantalon_palazzo", "falda"):
+        flags.append(bool(width) and (arm_beside(y, x0, -1) or arm_beside(y, x1, 1)))
+    min_run = max(3, int(0.015 * body_h))
+    solid = [False] * len(flags)
+    i = 0
+    while i < len(flags):
+        if flags[i]:
+            j = i
+            while j < len(flags) and flags[j]:
+                j += 1
+            if j - i >= min_run:
+                for k in range(i, j):
+                    solid[k] = True
+            i = j
+        else:
+            i += 1
+    shoulder_rows = max(1, int(0.16 * body_h))
+    arm_share = sum(solid[:shoulder_rows]) / max(1, min(shoulder_rows, len(solid)))
+    reach = max(4, scan_end - g_top)
+    first_arm = next((g_top + k for k, v in enumerate(solid) if v), None)
+    full_body_with_legs = split_ratio >= 0.25 and rel_top < 0.3
+    if prenda in ("pantalon", "short", "pantalon_palazzo", "falda") and not full_body_with_legs:
         manga = "sin_mangas"
     elif arm_share >= 0.55 or (first_arm is not None and first_arm - g_top < 0.12 * reach):
         manga = "sin_mangas"
@@ -318,11 +353,24 @@ def _describe(garment: np.ndarray, rgb: np.ndarray, skin_all: np.ndarray,
     else:
         manga = "larga"
 
+    componentes: List[str] = []
+    if full_body_with_legs:
+        # Una sola pieza desde los hombros con piernas: chaqueta y pantalón de la
+        # misma tela (terno) o un enterito / jumpsuit (conjunto top + pantalón)
+        if manga in ("larga", "tres_cuartos"):
+            prenda, componentes = "terno", ["chaqueta", "pantalon"]
+            ranked = ["terno", "conjunto", "pantalon"]
+        else:
+            prenda, componentes = "conjunto", ["polera" if manga == "corta" else "blusa_envolvente", "pantalon"]
+            ranked = ["conjunto", "terno", "pantalon"]
+
     # ---- Escote: piel sobre la prenda (hombros/pecho descubiertos) ----------
     escote = "redondo"
     if prenda not in ("pantalon", "short", "pantalon_palazzo", "falda"):
         band0 = max(0, g_top - int(0.06 * body_h))
-        chest = body_skin[band0:g_top + 1, gx0: gx1 + 1]
+        cx0 = gx0 + (gx1 - gx0) // 4
+        cx1 = gx1 - (gx1 - gx0) // 4
+        chest = body_skin[band0:g_top + 1, cx0: cx1 + 1]
         bare = chest.mean() if chest.size else 0.0
         shoulders_bare = manga == "sin_mangas" and arm_share >= 0.7
         if face_top is not None and rel_top >= 0.15 and shoulders_bare and bare >= 0.25:
@@ -335,7 +383,7 @@ def _describe(garment: np.ndarray, rgb: np.ndarray, skin_all: np.ndarray,
     confianza = 55
     confianza += 15 if face_top is not None else 0
     confianza += 10 if not cut_at_bottom else 0
-    confianza += 8 if scores[ranked[0]] - scores.get(ranked[1], 0) >= 2 else 0
+    confianza += 8 if scores.get(ranked[0], 4.0) - scores.get(ranked[1], 0) >= 2 else 0
     confianza = int(min(92, confianza))
 
     # Vista del contorno detectado (para el paso de bosquejo)
@@ -352,6 +400,7 @@ def _describe(garment: np.ndarray, rgb: np.ndarray, skin_all: np.ndarray,
         "camisa": "una camisa o blusa", "polera": "una polera",
         "blusa_envolvente": "un top cruzado", "chaqueta": "una chaqueta",
         "conjunto": "un conjunto de dos piezas",
+        "terno": "un terno (chaqueta y pantalón de la misma tela)",
     }
     largo_txt = {"largo": "largo hasta el tobillo", "midi": "largo midi (bajo la rodilla)",
                  "cadera": "corto", "cintura": "largo a la cintura", "crop": "corto (crop)"}
@@ -367,6 +416,7 @@ def _describe(garment: np.ndarray, rgb: np.ndarray, skin_all: np.ndarray,
 
     return {
         "prenda": prenda,
+        "componentes": componentes,
         "alternativas_prenda": ranked[:3],
         "silueta": silueta,
         "escote": escote,
@@ -383,6 +433,8 @@ def _describe(garment: np.ndarray, rgb: np.ndarray, skin_all: np.ndarray,
             "widths": [round(v, 1) for v in (bust, waist, hip, hem)],
         },
         "_face_top": face_top,
+        "_color": _rgb2lab(rgb[garment].reshape(-1, 1, 3) / 255.0).reshape(-1, 3).mean(axis=0).tolist(),
+        "_rel_bot": rel_bot,
         "_top": g_top,
         "_scores": scores,
     }
@@ -417,6 +469,20 @@ def analyze_garment_photo(image: Image.Image) -> Optional[Dict[str, Any]]:
     top = next((i for i in infos if i["prenda"] in tops), None)
     bottom = next((i for i in infos if i["prenda"] in bottoms), None)
     if top is not None and bottom is not None and top is not bottom:
+        same_fabric = float(np.sqrt(((np.array(top["_color"]) - np.array(bottom["_color"])) ** 2).sum())) < 16
+        if same_fabric and bottom["prenda"] in ("pantalon", "pantalon_palazzo") and top["_rel_bot"] >= 0.4:
+            # Chaqueta y pantalón de la misma tela: terno
+            result = dict(top)
+            result.update({
+                "prenda": "terno",
+                "componentes": ["chaqueta", "pantalon"],
+                "alternativas_prenda": ["terno", "chaqueta", "pantalon"],
+                "silueta": "recta",
+                "escote": "camisero",
+                "resumen_foto": "La foto parece mostrar un terno: chaqueta y pantalón de la misma tela. "
+                                "Si lleva chaleco, agrégalo en las piezas del conjunto.",
+            })
+            return result
         # Dos prendas distintas (p. ej. blusa + pantalón): conjunto
         result = dict(bottom)
         result.update({

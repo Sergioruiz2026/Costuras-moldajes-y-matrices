@@ -8,7 +8,9 @@ from etapa_01_nucleo.constantes import DEFAULT_TECH_SKETCH, GARMENT_TYPES
 from etapa_02_vision_bosquejo.analizador_foto import (
     analyze_garment_photo,
     is_photo_with_background,
+    shows_a_person,
 )
+from etapa_02_vision_bosquejo.analizador_ia import analyze_with_ai
 
 try:
     import pymupdf
@@ -146,9 +148,9 @@ def _sketch_from_photo(photo: Dict[str, Any], fallback_garment: str) -> Tuple[Di
         "largo_categoria": photo["largo_categoria"],
         "tiene_pinzas": prenda in ("vestido", "falda", "camisa", "pantalon") and silueta != "oversize",
         "corte_princesa": prenda == "vestido" and silueta in ("ajustada", "evase"),
-        "tiene_botones": prenda in ("camisa", "chaqueta"),
-        "tiene_cierre": prenda in ("vestido", "pantalon", "falda", "short", "pantalon_palazzo"),
-        "tiene_bolsillos": prenda in ("pantalon", "chaqueta", "short"),
+        "tiene_botones": prenda in ("camisa", "chaqueta", "terno"),
+        "tiene_cierre": prenda in ("vestido", "pantalon", "falda", "short", "pantalon_palazzo", "terno"),
+        "tiene_bolsillos": prenda in ("pantalon", "chaqueta", "short", "terno"),
         "tiene_pliegues": prenda == "falda" and silueta == "evase",
         "tiene_abertura": photo.get("tiene_abertura", False),
         "componentes": photo.get("componentes", []),
@@ -159,11 +161,52 @@ def _sketch_from_photo(photo: Dict[str, Any], fallback_garment: str) -> Tuple[Di
     return detected, photo.get("_contour_png")
 
 
+def _sketch_from_ai(ai: Dict[str, Any]) -> Dict[str, Any]:
+    detected = dict(DEFAULT_TECH_SKETCH)
+    detected.update({k: v for k, v in ai.items() if k not in ("resumen_ia", "accesorios_sin_molde")})
+    detected["accesorios_sin_molde"] = ai.get("accesorios_sin_molde", [])
+    detected["resumen_analisis"] = ai["resumen_ia"] + " (Reconocido con IA: revisa y corrige si algo no coincide.)"
+    detected["origen_analisis"] = "ia"
+    return detected
+
+
 def analyze_image_and_build_sketch(
     image_bytes: Optional[bytes],
     fallback_garment: str,
+    api_key: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], Optional[bytes]]:
-    """Analiza una imagen o dibujo y extrae sus proporciones para el bosquejo técnico."""
+    """Analiza una imagen o dibujo y extrae sus proporciones para el bosquejo técnico.
+    Con `api_key` se usa primero el reconocimiento con IA (cualquier prenda,
+    terno o disfraz); si falla o no hay clave, el análisis local."""
+    ai_warning = None
+    if image_bytes and api_key:
+        try:
+            ai = analyze_with_ai(image_bytes, api_key)
+            if ai["confianza"] > 0:
+                contour = None
+                try:
+                    with Image.open(io.BytesIO(image_bytes)) as src:
+                        photo_img = _trim_dark_screen_bars(src.convert("RGB"))
+                        if is_photo_with_background(photo_img) or shows_a_person(photo_img):
+                            photo = analyze_garment_photo(photo_img)
+                            contour = photo.get("_contour_png") if photo else None
+                except Exception:
+                    contour = None
+                return _sketch_from_ai(ai), contour
+            ai_warning = "La IA no encontró ropa en la imagen; se usó el análisis local."
+        except Exception as exc:  # sin internet, clave inválida, límite de uso…
+            ai_warning = f"No se pudo usar la IA ({exc}). Se usó el análisis local."
+    sketch, contour = _analyze_locally(image_bytes, fallback_garment)
+    if ai_warning:
+        sketch["aviso_ia"] = ai_warning
+    return sketch, contour
+
+
+def _analyze_locally(
+    image_bytes: Optional[bytes],
+    fallback_garment: str,
+) -> Tuple[Dict[str, Any], Optional[bytes]]:
+    """Análisis sin IA: fotos con fondo por color y posición; dibujos por silueta."""
     if not image_bytes or not HAS_PIL:
         sketch = dict(DEFAULT_TECH_SKETCH)
         sketch["prenda"] = fallback_garment
@@ -180,7 +223,7 @@ def analyze_image_and_build_sketch(
         # Fotos reales (persona con la prenda sobre un fondo con paisaje, tienda,
         # etc.): se reconoce la prenda por su color y su posición en el cuerpo.
         # Los dibujos y fotos de producto sobre fondo liso siguen el análisis de silueta.
-        if is_photo_with_background(img):
+        if is_photo_with_background(img) or shows_a_person(img):
             photo = analyze_garment_photo(img)
             if photo is not None:
                 return _sketch_from_photo(photo, fallback_garment)

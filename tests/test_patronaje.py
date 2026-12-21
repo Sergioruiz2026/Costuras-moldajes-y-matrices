@@ -429,5 +429,81 @@ class PhotoRecognitionTests(unittest.TestCase):
         self.assertNotIn("Q 110,48 128,32", svg)
 
 
+def _suit_photo() -> bytes:
+    """Foto sintética de un terno oscuro sobre pared lisa."""
+    image = Image.new("RGB", (300, 400), (205, 185, 160))
+    draw = ImageDraw.Draw(image)
+    skin, suit = (214, 160, 130), (45, 48, 60)
+    draw.ellipse((132, 20, 168, 62), fill=skin)
+    draw.rectangle((143, 58, 157, 75), fill=skin)
+    draw.polygon([(122, 190), (178, 190), (176, 380), (154, 380), (150, 230),
+                  (146, 380), (124, 380)], fill=suit)
+    draw.polygon([(110, 76), (190, 76), (204, 200), (194, 202), (186, 215),
+                  (114, 215), (106, 202), (96, 200)], fill=suit)
+    draw.polygon([(140, 76), (160, 76), (150, 120)], fill=(235, 235, 235))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+class SuitAndAITests(unittest.TestCase):
+    def test_suit_photo_on_plain_wall_is_recognised_as_terno(self):
+        sketch, _ = analyze_image_and_build_sketch(_suit_photo(), "camisa")
+        self.assertEqual(sketch["prenda"], "terno")
+        self.assertEqual(sketch["componentes"], ["chaqueta", "pantalon"])
+        self.assertEqual(sketch["manga"], "larga")
+
+    def test_ai_costume_is_mapped_to_patternable_components(self):
+        import json as _json
+        from etapa_02_vision_bosquejo.analizador_ia import analyze_with_ai
+
+        answer = {
+            "prenda": "disfraz", "componentes": ["blusa", "pollera", "chaleco", "capa"],
+            "silueta": "evasé", "escote": "corazón", "manga": "abullonada",
+            "largo_categoria": "largo", "accesorios_sin_molde": ["capa", "corona"],
+            "descripcion": "Disfraz de princesa.", "confianza": 80,
+        }
+
+        class Response:
+            status_code = 200
+
+            def json(self):
+                return {"content": [{"type": "text", "text": _json.dumps(answer)}]}
+
+        sent = {}
+
+        def fake_post(url, headers, json, timeout):
+            sent.update(url=url, headers=headers, body=json)
+            return Response()
+
+        result = analyze_with_ai(_suit_photo(), "sk-test", post=fake_post)
+        self.assertEqual(result["prenda"], "conjunto")
+        self.assertEqual(result["componentes"], ["camisa", "falda", "chaleco"])
+        self.assertEqual(result["escote"], "corazon")
+        self.assertIn("capa", result["resumen_ia"])
+        self.assertEqual(sent["headers"]["x-api-key"], "sk-test")
+        self.assertEqual(sent["body"]["messages"][0]["content"][0]["type"], "image")
+        # el molde del disfraz se genera con todas sus piezas
+        matrix = compute_pattern_matrix("conjunto", dict(STANDARD_SIZES["M"]), 1.0, "carta",
+                                        {**DEFAULT_TECH_SKETCH, **result})
+        self.assertEqual(matrix["components"], ["camisa", "falda", "chaleco"])
+
+    def test_failed_ai_call_falls_back_to_local_analysis_with_a_warning(self):
+        import etapa_02_vision_bosquejo.analizador_imagen as analyzer
+
+        original = analyzer.analyze_with_ai
+
+        def broken(image_bytes, api_key):
+            raise RuntimeError("sin conexión")
+
+        analyzer.analyze_with_ai = broken
+        try:
+            sketch, _ = analyzer.analyze_image_and_build_sketch(_suit_photo(), "camisa", api_key="x")
+        finally:
+            analyzer.analyze_with_ai = original
+        self.assertEqual(sketch["prenda"], "terno")
+        self.assertIn("sin conexión", sketch["aviso_ia"])
+
+
 if __name__ == "__main__":
     unittest.main()
