@@ -1509,15 +1509,18 @@ def _build_embroidery_animation_html(anim: Dict[str, Any]) -> str:
 <meta charset="utf-8">
 <style>
 *{{box-sizing:border-box;margin:0;padding:0}}
+html,body{{overflow-x:hidden}}
 body{{
   background:#1e1e2e;
   display:flex;flex-direction:column;align-items:center;
   padding:10px;font-family:system-ui,sans-serif;color:#cdd6f4;
 }}
 .wrap{{position:relative;border:4px solid #45475a;border-radius:8px;overflow:hidden;
-       box-shadow:0 4px 20px rgba(0,0,0,.5);margin-bottom:10px}}
-#sc{{display:block;background:#fafaf8}}
-#nl{{position:absolute;top:0;left:0;pointer-events:none}}
+       box-shadow:0 4px 20px rgba(0,0,0,.5);margin-bottom:10px;
+       width:100%;max-width:{cw}px}}
+/* El lienzo se ajusta al ancho de la columna: nunca corta los extremos */
+#sc{{display:block;background:#fafaf8;width:100%;height:auto}}
+#nl{{position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none}}
 .row{{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:center;margin-top:6px}}
 button{{padding:7px 16px;border:none;border-radius:6px;cursor:pointer;font-size:13px;font-weight:600}}
 #btnPlay{{background:#89b4fa;color:#1e1e2e}}
@@ -1788,7 +1791,7 @@ def _embroidery_step() -> None:
                 anim = result.get("animation_data")
                 if anim and anim.get("pts"):
                     html_anim = _build_embroidery_animation_html(anim)
-                    components.html(html_anim, height=600, scrolling=False)
+                    components.html(html_anim, height=640, scrolling=True)
                 else:
                     st.image(result["stitch_preview_png"], caption="Simulación de puntadas reales", use_container_width=True)
                     st.caption("Cada línea es una puntada individual, igual a como las bordará la máquina.")

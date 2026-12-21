@@ -59,7 +59,7 @@ MAX_STITCH_MM        = 7.0    # nunca dejar una puntada más larga que esto
 TRIM_JUMP_MM         = 2.0    # saltos mayores llevan corte de hilo
 TRAVEL_MM            = 3.0    # desplazamiento cosido permitido dentro del motivo
 LOCK_MM              = 0.4    # largo de las puntadas de remate
-PULL_COMP_PX         = 1      # compensación de tirón (≈0,12 mm de solape entre colores)
+PULL_COMP_PX         = 2      # compensación de tirón (≈0,25 mm de solape entre colores)
 RUN_MAX_THICK_MM     = 1.0    # más delgado que esto → solo puntada corrida
 CONTOUR_MAX_THICK_MM = 8.0    # hasta este grosor → relleno que sigue el contorno
 MIN_COLOR_SHARE      = 0.015  # colores con <1,5 % del área se funden con el más parecido
@@ -70,7 +70,8 @@ THREAD_WIDTH_MM      = 0.5    # grosor del hilo en las vistas (40 wt, ya asentad
 SATIN_MIN_LENGTH_MM  = 2.5    # trazos más cortos se rellenan como mancha
 SATIN_MIN_WIDTH_MM   = 1.0    # ancho mínimo: trazos finos salen como cordón
 SATIN_MAX_WIDTH_MM   = 4.5    # franjas más anchas → relleno (satén largo se suelta)
-SATIN_PULL_MM        = 0.15   # ensanche por lado para compensar el tirón del hilo
+SATIN_PULL_MM        = 0.3    # ensanche por lado para compensar el tirón del hilo
+SATIN_OVERLAP_MM     = 2.0    # un satén cerrado (anillo) pasa 2 mm sobre su inicio
 SAME_COLOR_DIST      = 48     # distancia RGB bajo la cual dos tonos son el mismo hilo
 
 
@@ -692,11 +693,16 @@ def _satin_branches(comp: np.ndarray) -> Tuple[List[Tuple[np.ndarray, bool]], np
             continue
         if not closed and length < 1.2 * local_w:  # puente corto entre cruces
             continue
+        # Un tramo que vuelve a su inicio (anillo con una ramita) también es cerrado
+        if not closed and len(path) > 8 and \
+                abs(path[0][0] - path[-1][0]) <= 2 and abs(path[0][1] - path[-1][1]) <= 2:
+            closed = True
         branches.append((arr, closed))
     return branches, dist
 
 
-def _emit_satin(st: _Stitcher, comp: np.ndarray, branches, dist: np.ndarray) -> None:
+def _emit_satin(st: _Stitcher, comp: np.ndarray, branches, dist: np.ndarray,
+                spacing_px: float) -> None:
     """Satén: zigzag de lado a lado de la franja cada SATIN_DENSITY_MM, con
     refuerzo (underlay) de puntada corrida por el centro antes del zigzag."""
     density = SATIN_DENSITY_MM * RES_PX_PER_MM
@@ -705,6 +711,9 @@ def _emit_satin(st: _Stitcher, comp: np.ndarray, branches, dist: np.ndarray) -> 
     pull = SATIN_PULL_MM * RES_PX_PER_MM
     travel = _ndi.binary_dilation(comp, iterations=2)
     h, w = dist.shape
+    sewn = Image.new("L", (w, h), 0)          # lo que el satén cubre de verdad
+    sewn_draw = ImageDraw.Draw(sewn)
+    thread_px = max(1, round(0.4 * RES_PX_PER_MM))
 
     pending = list(branches)
     while pending:
@@ -762,11 +771,37 @@ def _emit_satin(st: _Stitcher, comp: np.ndarray, branches, dist: np.ndarray) -> 
         # limitar al ancho típico del trazo
         halves = np.minimum(halves, 1.25 * float(np.median(halves)))
         halves = np.clip(halves + pull, min_half, max_half)
+        if closed and n > 4:
+            # Cerrar el anillo: seguir SATIN_OVERLAP_MM más allá del inicio
+            m = min(n - 2, max(2, int(round(SATIN_OVERLAP_MM * RES_PX_PER_MM / density))))
+            center = np.vstack([center, center[1:m + 1]])
+            normals = np.vstack([normals, normals[1:m + 1]])
+            halves = np.concatenate([halves, halves[1:m + 1]])
+            n = len(center)
+        prev_pt = None
         for i in range(n):
             side = 1 if i % 2 == 0 else -1
             cx, cy = center[i]
             nx, ny = normals[i]
-            st.stitch_to(st.pes(cx + side * nx * halves[i], cy + side * ny * halves[i]))
+            pt = (cx + side * nx * halves[i], cy + side * ny * halves[i])
+            st.stitch_to(st.pes(*pt))
+            if prev_pt is not None:
+                sewn_draw.line([prev_pt, pt], fill=255, width=thread_px)
+            prev_pt = pt
+
+    # Esquinas y puntas que el satén no alcanzó (p. ej. vértices de N, E, M):
+    # se completan con relleno tupido para que la letra quede entera
+    rest = comp & ~(np.asarray(sewn, dtype=np.uint8) > 0)
+    rest = _ndi.binary_opening(rest)
+    labels, nlab = _ndi.label(rest)
+    min_px = 0.25 * RES_PX_PER_MM ** 2
+    for li in range(1, nlab + 1):
+        piece = labels == li
+        if piece.sum() < min_px:
+            continue
+        piece = _ndi.binary_dilation(piece, iterations=1) & comp
+        _emit_tatami(st, piece, spacing_px, angle_deg=FILL_ANGLE_DEG,
+                     stitch_mm=FILL_STITCH_MM, travel=travel)
 
 
 def _skeleton_length_px(branches) -> float:
@@ -780,7 +815,7 @@ def _emit_region(st: _Stitcher, comp: np.ndarray, thick_mm: float, spacing_px: f
         # Franja alargada (anillo, letra, trazo) → satén / cordón
         if branches and length >= 3 * float(dist.max()) and \
                 length >= SATIN_MIN_LENGTH_MM * RES_PX_PER_MM:
-            _emit_satin(st, comp, branches, dist)
+            _emit_satin(st, comp, branches, dist, spacing_px)
             return "saten"
         # Mancha pequeña y redondeada → relleno que sigue el contorno
         _emit_contour_fill(st, comp, spacing_px)
