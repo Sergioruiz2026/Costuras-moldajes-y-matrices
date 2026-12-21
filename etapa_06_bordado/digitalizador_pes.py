@@ -66,11 +66,12 @@ MIN_COLOR_SHARE      = 0.015  # colores con <1,5 % del área se funden con el m�
 MIN_REGION_MM2       = 0.6    # zonas menores a esto no se bordan
 MAX_HOLES_CONTOUR    = 2      # franjas con más huecos (letras dentro) → tatami
 SATIN_DENSITY_MM     = 0.18   # avance por puntada (cada lado queda a 0,36 mm)
-THREAD_WIDTH_MM      = 0.5    # grosor del hilo en las vistas (40 wt, ya asentado en la tela)
+THREAD_WIDTH_MM      = 0.42   # grosor del hilo en las vistas (40 wt)
 SATIN_MIN_LENGTH_MM  = 2.5    # trazos más cortos se rellenan como mancha
-SATIN_MIN_WIDTH_MM   = 1.0    # ancho mínimo: trazos finos salen como cordón
+SATIN_MIN_WIDTH_MM   = 0.8    # ancho mínimo: trazos finos salen como cordón
 SATIN_MAX_WIDTH_MM   = 4.5    # franjas más anchas → relleno (satén largo se suelta)
-SATIN_PULL_MM        = 0.3    # ensanche por lado para compensar el tirón del hilo
+SATIN_PULL_MM        = 0.1    # ensanche por lado para compensar el tirón del hilo
+SATIN_THIN_PX        = 1      # afinado de letras/trazos (1 px = 0,125 mm por lado)
 SATIN_OVERLAP_MM     = 2.0    # un satén cerrado (anillo) pasa 2 mm sobre su inicio
 SAME_COLOR_DIST      = 48     # distancia RGB bajo la cual dos tonos son el mismo hilo
 
@@ -808,8 +809,18 @@ def _skeleton_length_px(branches) -> float:
     return sum(float(np.hypot(*np.diff(a, axis=0).T).sum()) for a, _ in branches)
 
 
-def _emit_region(st: _Stitcher, comp: np.ndarray, thick_mm: float, spacing_px: float) -> str:
+def _emit_region(st: _Stitcher, comp: np.ndarray, thick_mm: float, spacing_px: float,
+                 exact: Optional[np.ndarray] = None) -> str:
     if thick_mm <= SATIN_MAX_WIDTH_MM and _count_holes(comp) <= MAX_HOLES_CONTOUR:
+        # El satén (letras, trazos, anillos) se calcula sobre la forma real, sin el
+        # solape entre colores: así las letras no engordan ni se cierran sus huecos
+        if exact is not None and exact.any():
+            comp = exact
+            # Trazos gruesos (letras en negrita) se afinan levemente para verse prolijos
+            if thick_mm >= 1.5 and SATIN_THIN_PX:
+                thinner = _ndi.binary_erosion(comp, iterations=SATIN_THIN_PX)
+                if thinner.sum() > 0.6 * comp.sum():
+                    comp = thinner
         branches, dist = _satin_branches(comp)
         length = _skeleton_length_px(branches)
         # Franja alargada (anillo, letra, trazo) → satén / cordón
@@ -1075,7 +1086,8 @@ def digitize_image_to_pes(
             if thick > CONTOUR_MAX_THICK_MM:
                 fill_area += area
             total += area
-            regions.append((comp, x0, y0, thick))
+            exact = comp & mask[y0:y1, x0:x1]   # forma real, sin el solape
+            regions.append((comp, x0, y0, thick, exact))
         if regions:
             # Primero los fondos grandes; al final bordes/franjas (quedan encima)
             plan.append(((fill_area / total) <= 0.5, -total, rgb, regions))
@@ -1102,13 +1114,13 @@ def digitize_image_to_pes(
                 hx = st.pos[0] * RES_PX_PER_MM / 10
                 hy = st.pos[1] * RES_PX_PER_MM / 10
                 def _d(reg) -> float:
-                    c, ox, oy, _ = reg
+                    c, ox, oy, _, _ = reg
                     dx = max(ox - hx, 0, hx - (ox + c.shape[1]))
                     dy = max(oy - hy, 0, hy - (oy + c.shape[0]))
                     return dx * dx + dy * dy
                 k = min(range(len(pending)), key=lambda i: _d(pending[i]))
-            comp, st.ox, st.oy, thick = pending.pop(k)
-            kinds.add(_emit_region(st, comp, thick, spacing_px))
+            comp, st.ox, st.oy, thick, exact = pending.pop(k)
+            kinds.add(_emit_region(st, comp, thick, spacing_px, exact))
 
     if st.sc == 0:
         raise ValueError(
