@@ -1499,6 +1499,9 @@ def _build_embroidery_animation_html(anim: Dict[str, Any]) -> str:
         cw = max(80, round(MAX_DIM * aspect))
 
     total_pts = len(anim["pts"])
+    # Grosor real del hilo (~0,5 mm) relativo al ancho del diseño: así la
+    # animación se ve cubierta como el bordado real, sin rayas de fondo.
+    thread_frac = float(anim.get("thread_frac", 0.0))
 
     return f"""<!DOCTYPE html>
 <html>
@@ -1553,7 +1556,7 @@ const PTS={pts_json};
 const COLORS={colors_json};
 const TOTAL={total_pts};
 const N_COLORS={n_colors};
-const CW={cw},CH={ch},PAD=14;
+const CW={cw},CH={ch},PAD=14,THREAD_FRAC={thread_frac};
 const DW=CW-PAD*2,DH=CH-PAD*2;
 
 const sc=document.getElementById('sc');
@@ -1599,7 +1602,7 @@ function updateUI(){{
 function animate(){{
   if(!running)return;
   const batch=getBatch();
-  ctx.lineWidth=1.6;ctx.lineCap='round';ctx.lineJoin='round';
+  ctx.lineWidth=Math.max(1.2,THREAD_FRAC*DW);ctx.lineCap='round';ctx.lineJoin='round';
   let pathOpen=false;
 
   function flushPath(){{if(pathOpen){{ctx.stroke();pathOpen=false;}}}}
@@ -1740,8 +1743,8 @@ def _embroidery_step() -> None:
         with col_b:
             row_sp = st.select_slider(
                 "Separación entre filas (mm)",
-                options=[0.4, 0.5, 0.6, 0.75, 1.0], value=0.4, key="row_sp_sl",
-                help="Mayor separación = menos puntadas, relleno más abierto.",
+                options=[0.35, 0.4, 0.5, 0.6, 0.75, 1.0], value=0.35, key="row_sp_sl",
+                help="0,35 mm = relleno tupido sin separaciones (recomendado). Mayor separación = menos puntadas, relleno más abierto.",
             )
             pes_ver = st.selectbox(
                 "Versión PES", [6, 1],

@@ -65,7 +65,8 @@ CONTOUR_MAX_THICK_MM = 8.0    # hasta este grosor → relleno que sigue el conto
 MIN_COLOR_SHARE      = 0.015  # colores con <1,5 % del área se funden con el más parecido
 MIN_REGION_MM2       = 0.6    # zonas menores a esto no se bordan
 MAX_HOLES_CONTOUR    = 2      # franjas con más huecos (letras dentro) → tatami
-SATIN_DENSITY_MM     = 0.2    # avance por puntada (cada lado queda a 0,4 mm)
+SATIN_DENSITY_MM     = 0.18   # avance por puntada (cada lado queda a 0,36 mm)
+THREAD_WIDTH_MM      = 0.5    # grosor del hilo en las vistas (40 wt, ya asentado en la tela)
 SATIN_MIN_LENGTH_MM  = 2.5    # trazos más cortos se rellenan como mancha
 SATIN_MIN_WIDTH_MM   = 1.0    # ancho mínimo: trazos finos salen como cordón
 SATIN_MAX_WIDTH_MM   = 4.5    # franjas más anchas → relleno (satén largo se suelta)
@@ -432,10 +433,11 @@ def _emit_contour_fill(st: _Stitcher, comp: np.ndarray, spacing_px: float) -> No
         level += spacing_px
 
 
-def _sample_rows_for_fill(mask: np.ndarray, row_stride: int) -> List[int]:
-    """Filas a bordar: cada row_stride y además una fila en cada franja
-    horizontal delgada que quedaría entre filas regulares."""
-    sampled = set(range(row_stride // 2, mask.shape[0], row_stride))
+def _sample_rows_for_fill(mask: np.ndarray, row_stride: float) -> List[int]:
+    """Filas a bordar: cada row_stride px (admite decimales, p. ej. 0,35 mm = 2,8 px)
+    y además una fila en cada franja horizontal delgada entre filas regulares."""
+    sampled = set(np.round(np.arange(row_stride / 2, mask.shape[0], row_stride)).astype(int).tolist())
+    sampled = {r for r in sampled if 0 <= r < mask.shape[0]}
     active = np.flatnonzero(mask.any(axis=1))
     if active.size:
         breaks = np.flatnonzero(np.diff(active) > 1) + 1
@@ -491,7 +493,7 @@ def _emit_tatami(st: _Stitcher, comp: np.ndarray, spacing_px: float,
     else:
         rmask = comp
         to_orig = to_rot = lambda x, y: (float(x), float(y))
-    stride = max(1, int(round(spacing_px)))
+    stride = max(1.0, float(spacing_px))
     rows = _sample_rows_for_fill(rmask, stride)
     spans: List[List[Tuple[int, int]]] = []
     for y in rows:
@@ -851,7 +853,7 @@ def _generate_stitch_preview_png(
     # Grosor real del hilo (~0,4 mm) y marca de cada pinchazo de aguja, para que
     # se vea puntada por puntada y no como líneas continuas
     px_per_unit = dw / range_x
-    thread_w = max(2, round(4 * px_per_unit))
+    thread_w = max(2, round(THREAD_WIDTH_MM * 10 * px_per_unit))
 
     def _flush() -> None:
         if len(current_seg) >= 2:
@@ -946,6 +948,7 @@ def _extract_animation_data(
         "pts":    pts,
         "colors": ["#{:02X}{:02X}{:02X}".format(*c) for c in palette_colors],
         "aspect": rx / ry,
+        "thread_frac": THREAD_WIDTH_MM * 10 / rx,
     }
 
 
@@ -994,8 +997,8 @@ def digitize_image_to_pes(
         )
     if not 1 <= max_colors <= 12:
         raise ValueError("El diseño debe usar entre 1 y 12 colores.")
-    if not 0.4 <= row_spacing_mm <= 1.0:
-        raise ValueError("La separación entre filas debe estar entre 0,4 y 1 mm.")
+    if not 0.35 <= row_spacing_mm <= 1.0:
+        raise ValueError("La separación entre filas debe estar entre 0,35 y 1 mm.")
     if pes_version not in (1, 6):
         raise ValueError("La versión PES debe ser 1 o 6.")
 
