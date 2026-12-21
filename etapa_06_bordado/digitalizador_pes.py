@@ -6,9 +6,10 @@ Cómo funciona (v2):
   2. Cada color produce una máscara con SOLO su zona visible. Un anillo
      (p. ej. el borde amarillo de un escudo) es un anillo, no un disco lleno.
   3. Cada zona conectada se borda según su grosor:
-       · línea fina        → puntada corrida por el contorno
-       · franja / anillo   → relleno paralelo al contorno (círculos que siguen
-                             la forma, sin entrar en el centro)
+       · franja / anillo / letra (hasta 7 mm) → puntada SATÉN: zigzag apretado
+                             de lado a lado siguiendo el eje central; los trazos
+                             finos salen como cordón (mín. 1 mm de ancho)
+       · mancha chica      → relleno paralelo al contorno
        · área grande       → relleno tatami por filas, agrupado por secciones
                              para minimizar cortes, con contorno previo.
   4. Se agregan remates al inicio y fin de cada tramo y un corte (TRIM) antes
@@ -35,8 +36,10 @@ except ImportError:  # scipy llega con scikit-image
 
 try:
     from skimage.measure import find_contours as _find_contours
+    from skimage.morphology import skeletonize as _skeletonize
 except ImportError:
     _find_contours = None
+    _skeletonize = None
 
 
 MAX_IMAGE_BYTES  = 12 * 1024 * 1024
@@ -46,8 +49,12 @@ HOOP_MARGIN_MM   = 5.0
 
 RES_PX_PER_MM        = 8      # resolución de trabajo de las máscaras (0,125 mm)
 PIXELS_PER_MM        = RES_PX_PER_MM
-STITCH_LENGTH_MM     = 2.5    # puntada de contorno / corrida
-FILL_STITCH_MM       = 3.0    # puntada de tatami
+STITCH_LENGTH_MM     = 2.0    # puntada de contorno / corrida
+FILL_STITCH_MM       = 2.0    # puntada del relleno: corta para que no quede suelto
+FILL_ANGLE_DEG       = 45     # relleno en diagonal (no se notan las filas)
+UNDERLAY_SPACING_MM  = 2.0    # base de refuerzo bajo el relleno
+UNDERLAY_STITCH_MM   = 3.0
+UNDERLAY_INSET_MM    = 0.3    # la base queda escondida dentro del borde
 MAX_STITCH_MM        = 7.0    # nunca dejar una puntada más larga que esto
 TRIM_JUMP_MM         = 2.0    # saltos mayores llevan corte de hilo
 TRAVEL_MM            = 3.0    # desplazamiento cosido permitido dentro del motivo
@@ -58,6 +65,11 @@ CONTOUR_MAX_THICK_MM = 8.0    # hasta este grosor → relleno que sigue el conto
 MIN_COLOR_SHARE      = 0.015  # colores con <1,5 % del área se funden con el más parecido
 MIN_REGION_MM2       = 0.6    # zonas menores a esto no se bordan
 MAX_HOLES_CONTOUR    = 2      # franjas con más huecos (letras dentro) → tatami
+SATIN_DENSITY_MM     = 0.2    # avance por puntada (cada lado queda a 0,4 mm)
+SATIN_MIN_LENGTH_MM  = 2.5    # trazos más cortos se rellenan como mancha
+SATIN_MIN_WIDTH_MM   = 1.0    # ancho mínimo: trazos finos salen como cordón
+SATIN_MAX_WIDTH_MM   = 4.5    # franjas más anchas → relleno (satén largo se suelta)
+SATIN_PULL_MM        = 0.15   # ensanche por lado para compensar el tirón del hilo
 SAME_COLOR_DIST      = 48     # distancia RGB bajo la cual dos tonos son el mismo hilo
 
 
@@ -434,41 +446,83 @@ def _sample_rows_for_fill(mask: np.ndarray, row_stride: int) -> List[int]:
     return sorted(sampled)
 
 
-def _emit_tatami(st: _Stitcher, comp: np.ndarray, spacing_px: float) -> None:
-    """Relleno por filas agrupado en secciones (pocas interrupciones)."""
+def _rotated_grid(comp: np.ndarray, angle_deg: float):
+    """Gira la máscara para rellenar en diagonal. Devuelve (máscara girada,
+    función girada→original, función original→girada), coordenadas (x, y) en px."""
+    th = math.radians(angle_deg)
+    c, s_ = math.cos(th), math.sin(th)
+    h, w = comp.shape
+    c0 = np.array([(w - 1) / 2, (h - 1) / 2])
+    R = np.array([[c, -s_], [s_, c]])
+    corners = np.array([[0, 0], [w - 1, 0], [0, h - 1], [w - 1, h - 1]], dtype=float) - c0
+    rc = corners @ R.T
+    W = int(math.ceil(rc[:, 0].max() - rc[:, 0].min())) + 3
+    H = int(math.ceil(rc[:, 1].max() - rc[:, 1].min())) + 3
+    c1 = np.array([(W - 1) / 2, (H - 1) / 2])
+    yy, xx = np.mgrid[0:H, 0:W]
+    q = np.stack([xx.ravel() - c1[0], yy.ravel() - c1[1]], axis=1) @ R  # R^T aplicado
+    ox = np.round(q[:, 0] + c0[0]).astype(int)
+    oy = np.round(q[:, 1] + c0[1]).astype(int)
+    ok = (ox >= 0) & (ox < w) & (oy >= 0) & (oy < h)
+    rmask = np.zeros(H * W, dtype=bool)
+    rmask[ok] = comp[oy[ok], ox[ok]]
+    rmask = rmask.reshape(H, W)
+
+    def to_orig(x: float, y: float) -> Tuple[float, float]:
+        v = R.T @ np.array([x - c1[0], y - c1[1]])
+        return float(v[0] + c0[0]), float(v[1] + c0[1])
+
+    def to_rot(x: float, y: float) -> Tuple[float, float]:
+        v = R @ np.array([x - c0[0], y - c0[1]])
+        return float(v[0] + c1[0]), float(v[1] + c1[1])
+
+    return rmask, to_orig, to_rot
+
+
+def _emit_tatami(st: _Stitcher, comp: np.ndarray, spacing_px: float,
+                 angle_deg: float = 0.0, stitch_mm: float = FILL_STITCH_MM,
+                 travel: Optional[np.ndarray] = None) -> None:
+    """Relleno por filas cortas y escalonadas, en el ángulo indicado, agrupado en
+    secciones para cortar el hilo lo menos posible."""
+    if travel is None:
+        travel = _ndi.binary_dilation(comp, iterations=1)
+    if angle_deg % 180:
+        rmask, to_orig, to_rot = _rotated_grid(comp, angle_deg)
+    else:
+        rmask = comp
+        to_orig = to_rot = lambda x, y: (float(x), float(y))
     stride = max(1, int(round(spacing_px)))
-    rows = _sample_rows_for_fill(comp, stride)
+    rows = _sample_rows_for_fill(rmask, stride)
     spans: List[List[Tuple[int, int]]] = []
     for y in rows:
-        r = comp[y].astype(np.int8)
+        r = rmask[y].astype(np.int8)
         ch = np.diff(np.pad(r, (1, 1)))
         starts = np.flatnonzero(ch == 1)
         ends = np.flatnonzero(ch == -1) - 1
         spans.append([(int(a), int(b)) for a, b in zip(starts, ends)])
     used = [[False] * len(s) for s in spans]
-    travel = _ndi.binary_dilation(comp, iterations=1)
-    fill_len = FILL_STITCH_MM * RES_PX_PER_MM
+    fill_len = stitch_mm * RES_PX_PER_MM
 
     def stitch_span(ri: int, si: int, left_to_right: bool) -> None:
         a, b = spans[ri][si]
         y = rows[ri]
         if b - a < 2:
             a, b = a - 1, b + 1
-        offset = (ri % 3) * fill_len / 3  # escalonado tipo ladrillo
-        xs = [x for x in np.arange(a + offset, b, fill_len) if x > a + 1]
+        offset = (ri % 3) * fill_len / 3  # escalonado: los pinchazos no se alinean
+        xs = [x for x in np.arange(a + offset, b, fill_len) if a + 1 < x < b - 1]
         xs = [a] + xs + [b]
         if not left_to_right:
             xs = xs[::-1]
-        start = st.pes(xs[0], y)
+        start = st.pes(*to_orig(xs[0], y))
         inside = st.pos is not None and _segment_inside(st, travel, st.pos, start)
         st.travel_to(start, inside)
         for x in xs[1:]:
-            st.stitch_to(st.pes(x, y))
+            st.stitch_to(st.pes(*to_orig(x, y)))
 
     remaining = sum(len(s) for s in spans)
     while remaining:
-        # Inicio de sección: el tramo libre más cercano (o el primero)
-        here = _pos_px(st)
+        here_o = _pos_px(st)
+        here = None if here_o is None else to_rot(*here_o)
         best = None
         for ri, row_spans in enumerate(spans):
             for si, (a, b) in enumerate(row_spans):
@@ -511,16 +565,225 @@ def _emit_tatami(st: _Stitcher, comp: np.ndarray, spacing_px: float) -> None:
             ltr = not ltr
 
 
+def _emit_fill(st: _Stitcher, comp: np.ndarray, spacing_px: float) -> None:
+    """Relleno prolijo para áreas anchas:
+      1. contorno corrido 0,3 mm hacia adentro (marca el borde),
+      2. base de refuerzo cruzada (-45°, filas cada 2 mm) que sostiene la tela,
+      3. relleno final a 45° con puntadas cortas escalonadas y filas tupidas."""
+    inset = UNDERLAY_INSET_MM * RES_PX_PER_MM
+    dist = _ndi.distance_transform_edt(np.pad(comp, 1))
+    inner = dist[1:-1, 1:-1] > inset
+    travel = _ndi.binary_dilation(comp, iterations=1)
+    if inner.any():
+        curves = [c - 1 for c in _contours_at(dist, inset)]
+        _run_curves(st, curves, travel, STITCH_LENGTH_MM * RES_PX_PER_MM)
+        _emit_tatami(st, inner, UNDERLAY_SPACING_MM * RES_PX_PER_MM,
+                     angle_deg=FILL_ANGLE_DEG + 90, stitch_mm=UNDERLAY_STITCH_MM,
+                     travel=travel)
+    _emit_tatami(st, comp, spacing_px, angle_deg=FILL_ANGLE_DEG,
+                 stitch_mm=FILL_STITCH_MM, travel=travel)
+
+
+# ---------------------------------------------------------------------------
+# Puntada satén / cordón (zigzag a lo ancho de la franja)
+# ---------------------------------------------------------------------------
+
+_NB8 = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+
+
+def _trace_skeleton(skel: np.ndarray) -> List[Tuple[List[Tuple[int, int]], bool]]:
+    """Convierte un esqueleto (1 px) en tramos [(puntos (y,x), es_cerrado)]."""
+    pts = set(zip(*np.nonzero(skel)))
+    if not pts:
+        return []
+
+    def nbs(p):
+        y, x = p
+        return [(y + dy, x + dx) for dy, dx in _NB8 if (y + dy, x + dx) in pts]
+
+    deg = {p: len(nbs(p)) for p in pts}
+    nodes = {p for p, d in deg.items() if d != 2}
+    used_edges = set()
+    paths: List[Tuple[List[Tuple[int, int]], bool]] = []
+
+    def walk(start, first):
+        path = [start, first]
+        used_edges.add((start, first)); used_edges.add((first, start))
+        prev, cur = start, first
+        while cur not in nodes:
+            nxt = [q for q in nbs(cur) if q != prev and (cur, q) not in used_edges]
+            if not nxt:
+                break
+            # preferir vecinos ortogonales (evita atajos en esquinas)
+            nxt.sort(key=lambda q: abs(q[0] - cur[0]) + abs(q[1] - cur[1]))
+            q = nxt[0]
+            used_edges.add((cur, q)); used_edges.add((q, cur))
+            path.append(q)
+            prev, cur = cur, q
+            if cur == start:
+                break
+        return path
+
+    for n0 in nodes:
+        for q in nbs(n0):
+            if (n0, q) not in used_edges:
+                paths.append((walk(n0, q), False))
+    # Bucles sin nodos (p. ej. un anillo perfecto)
+    visited = {p for path, _ in paths for p in path} | nodes
+    for p in sorted(pts):
+        if p in visited:
+            continue
+        nodes.add(p)
+        loop = walk(p, nbs(p)[0]) if nbs(p) else [p]
+        nodes.discard(p)
+        visited.update(loop)
+        paths.append((loop, len(loop) > 3 and loop[0] == loop[-1]))
+    return paths
+
+
+def _smooth_path(xy: np.ndarray, closed: bool, win: int = 5) -> np.ndarray:
+    if len(xy) < win:
+        return xy
+    k = np.ones(win) / win
+    if closed:
+        body = xy[:-1]
+        ext = np.vstack([body[-win:], body, body[:win]])
+        sm = np.stack([np.convolve(ext[:, i], k, mode="same") for i in (0, 1)], axis=1)
+        sm = sm[win:win + len(body)]
+        return np.vstack([sm, sm[:1]])
+    sm = np.stack([np.convolve(xy[:, i], k, mode="same") for i in (0, 1)], axis=1)
+    half = win // 2
+    sm[:half] = xy[:half]
+    sm[-half:] = xy[-half:]
+    return sm
+
+
+def _resample_open(xy: np.ndarray, step: float) -> np.ndarray:
+    seg = np.hypot(*np.diff(xy, axis=0).T)
+    cum = np.concatenate([[0.0], np.cumsum(seg)])
+    if cum[-1] < step:
+        return xy[[0, -1]] if len(xy) > 1 else xy
+    n = max(2, int(round(cum[-1] / step)) + 1)
+    t = np.linspace(0, cum[-1], n)
+    return np.stack([np.interp(t, cum, xy[:, 0]), np.interp(t, cum, xy[:, 1])], axis=1)
+
+
+def _satin_branches(comp: np.ndarray) -> Tuple[List[Tuple[np.ndarray, bool]], np.ndarray]:
+    """Ejes centrales (x,y en px) de una franja, sin ramitas cortas."""
+    dist = _ndi.distance_transform_edt(np.pad(comp, 1))[1:-1, 1:-1]
+    skel = _skeletonize(comp)
+    branches = []
+    for path, closed in _trace_skeleton(skel):
+        if len(path) < 2:
+            continue
+        arr = np.array([(x, y) for y, x in path], dtype=float)
+        length = float(np.hypot(*np.diff(arr, axis=0).T).sum())
+        # Ramita que termina en punta y es más corta que el ancho local → espolón
+        ends = [path[0], path[-1]]
+        is_spur = (not closed) and any(
+            sum(1 for dy, dx in _NB8 if skel[min(max(e[0] + dy, 0), skel.shape[0] - 1),
+                                              min(max(e[1] + dx, 0), skel.shape[1] - 1)]) <= 1
+            for e in ends
+        )
+        local_w = float(max(dist[path[0]], dist[path[-1]]))
+        if is_spur and length < 2.2 * local_w:
+            continue
+        if not closed and length < 1.2 * local_w:  # puente corto entre cruces
+            continue
+        branches.append((arr, closed))
+    return branches, dist
+
+
+def _emit_satin(st: _Stitcher, comp: np.ndarray, branches, dist: np.ndarray) -> None:
+    """Satén: zigzag de lado a lado de la franja cada SATIN_DENSITY_MM, con
+    refuerzo (underlay) de puntada corrida por el centro antes del zigzag."""
+    density = SATIN_DENSITY_MM * RES_PX_PER_MM
+    min_half = SATIN_MIN_WIDTH_MM * RES_PX_PER_MM / 2
+    max_half = SATIN_MAX_WIDTH_MM * RES_PX_PER_MM / 2
+    pull = SATIN_PULL_MM * RES_PX_PER_MM
+    travel = _ndi.binary_dilation(comp, iterations=2)
+    h, w = dist.shape
+
+    pending = list(branches)
+    while pending:
+        here = _pos_px(st)
+        if here is not None:
+            def _d(b):
+                a = b[0]
+                return min(((a[0] - here) ** 2).sum(), ((a[-1] - here) ** 2).sum())
+            pending.sort(key=_d)
+        arr, closed = pending.pop(0)
+        if here is not None and not closed and \
+                ((arr[-1] - here) ** 2).sum() < ((arr[0] - here) ** 2).sum():
+            arr = arr[::-1]
+        if closed:
+            arr = _rotate_to_nearest(arr, here)
+        # Eje suavizado: el esqueleto en píxeles es escalonado y daría puntadas torcidas
+        arr = _resample_open(arr, 1.0)
+        if closed and not np.allclose(arr[0], arr[-1]):
+            arr = np.vstack([arr, arr[:1]])
+        arr = _smooth_path(arr, closed, win=max(5, int(1.5 * RES_PX_PER_MM) | 1))
+        center = _resample_open(arr, density)
+        if len(center) < 2:
+            continue
+
+        # 1) Refuerzo central (underlay) ida, para fijar la tela
+        under = _resample_open(arr, STITCH_LENGTH_MM * RES_PX_PER_MM)
+        start = st.pes(*under[0])
+        inside = st.pos is not None and _segment_inside(st, travel, st.pos, start)
+        st.travel_to(start, inside)
+        for p in under[1:]:
+            st.stitch_to(st.pes(*p))
+
+        # 2) Satén de vuelta, alternando lados, perpendicular al eje
+        center = center[::-1]
+        n = len(center)
+        k = max(1, int(round(0.6 * RES_PX_PER_MM / density)))  # tangente sobre ±0,6 mm
+        idx = np.arange(n)
+        if closed:
+            body = n - 1
+            ia = (idx - k) % body
+            ib = (idx + k) % body
+        else:
+            ia = np.clip(idx - k, 0, n - 1)
+            ib = np.clip(idx + k, 0, n - 1)
+        t = center[ib] - center[ia]
+        tl = np.hypot(t[:, 0], t[:, 1])
+        tl[tl == 0] = 1.0
+        normals = np.stack([-t[:, 1] / tl, t[:, 0] / tl], axis=1)
+        yi = np.clip(np.round(center[:, 1]).astype(int), 0, h - 1)
+        xi = np.clip(np.round(center[:, 0]).astype(int), 0, w - 1)
+        halves = dist[yi, xi].astype(float)
+        win = max(3, int(RES_PX_PER_MM / density) | 1)  # ancho promediado sobre ~1 mm
+        halves = np.convolve(np.pad(halves, win // 2, mode="edge"), np.ones(win) / win, "valid")
+        # En los cruces (M, V, E) el ancho medido se infla y abre un abanico:
+        # limitar al ancho típico del trazo
+        halves = np.minimum(halves, 1.25 * float(np.median(halves)))
+        halves = np.clip(halves + pull, min_half, max_half)
+        for i in range(n):
+            side = 1 if i % 2 == 0 else -1
+            cx, cy = center[i]
+            nx, ny = normals[i]
+            st.stitch_to(st.pes(cx + side * nx * halves[i], cy + side * ny * halves[i]))
+
+
+def _skeleton_length_px(branches) -> float:
+    return sum(float(np.hypot(*np.diff(a, axis=0).T).sum()) for a, _ in branches)
+
+
 def _emit_region(st: _Stitcher, comp: np.ndarray, thick_mm: float, spacing_px: float) -> str:
-    if thick_mm <= RUN_MAX_THICK_MM:
-        _emit_running_outline(st, comp)
-        return "corrida"
-    if thick_mm <= CONTOUR_MAX_THICK_MM and _count_holes(comp) <= MAX_HOLES_CONTOUR:
-        # Franja/anillo simple (p. ej. el borde de un escudo): sigue la forma
+    if thick_mm <= SATIN_MAX_WIDTH_MM and _count_holes(comp) <= MAX_HOLES_CONTOUR:
+        branches, dist = _satin_branches(comp)
+        length = _skeleton_length_px(branches)
+        # Franja alargada (anillo, letra, trazo) → satén / cordón
+        if branches and length >= 3 * float(dist.max()) and \
+                length >= SATIN_MIN_LENGTH_MM * RES_PX_PER_MM:
+            _emit_satin(st, comp, branches, dist)
+            return "saten"
+        # Mancha pequeña y redondeada → relleno que sigue el contorno
         _emit_contour_fill(st, comp, spacing_px)
         return "contorno"
-    _emit_running_outline(st, comp)  # contorno previo: borde limpio y estabiliza
-    _emit_tatami(st, comp, spacing_px)
+    _emit_fill(st, comp, spacing_px)
     return "tatami"
 
 
@@ -585,11 +848,21 @@ def _generate_stitch_preview_png(
     color_idx = 0
     current_seg: List[Tuple[int, int]] = []
 
+    # Grosor real del hilo (~0,4 mm) y marca de cada pinchazo de aguja, para que
+    # se vea puntada por puntada y no como líneas continuas
+    px_per_unit = dw / range_x
+    thread_w = max(2, round(4 * px_per_unit))
+
     def _flush() -> None:
         if len(current_seg) >= 2:
             ci = min(color_idx, len(palette_colors) - 1)
             r, g, b = palette_colors[ci]
-            draw_ctx.line(current_seg, fill=(r, g, b), width=2)
+            shade = (int(r * 0.55), int(g * 0.55), int(b * 0.55))
+            for a, b2 in zip(current_seg, current_seg[1:]):
+                draw_ctx.line([a, b2], fill=(r, g, b), width=thread_w)
+            if thread_w >= 3:
+                for x, y in current_seg:
+                    draw_ctx.point((x, y), fill=shade)
 
     for s in pattern.stitches:
         x, y, cmd = int(s[0]), int(s[1]), int(s[2])
@@ -697,7 +970,7 @@ def digitize_image_to_pes(
             "Falta la dependencia pyembroidery. Instala los paquetes de requirements.txt "
             "y reinicia la aplicación."
         )
-    if _ndi is None or _find_contours is None:
+    if _ndi is None or _find_contours is None or _skeletonize is None:
         raise ValueError(
             "Falta scikit-image (incluye scipy). Instala los paquetes de requirements.txt "
             "y reinicia la aplicación."
@@ -721,8 +994,8 @@ def digitize_image_to_pes(
         )
     if not 1 <= max_colors <= 12:
         raise ValueError("El diseño debe usar entre 1 y 12 colores.")
-    if not 0.5 <= row_spacing_mm <= 1.0:
-        raise ValueError("La separación entre filas debe estar entre 0,5 y 1 mm.")
+    if not 0.4 <= row_spacing_mm <= 1.0:
+        raise ValueError("La separación entre filas debe estar entre 0,4 y 1 mm.")
     if pes_version not in (1, 6):
         raise ValueError("La versión PES debe ser 1 o 6.")
 
@@ -810,16 +1083,34 @@ def digitize_image_to_pes(
     output = io.BytesIO()
     pyembroidery.write_pes(pattern, output, {"version": pes_version, "pes version": pes_version})
 
+    # Contar las puntadas tal como quedaron en el archivo (el codificador PES
+    # puede agregar alguna al ajustar saltos): es lo que bordará la máquina.
+    try:
+        written = pyembroidery.read_pes(io.BytesIO(output.getvalue()))
+        per_color = [0] * n
+        k = 0
+        for _, _, cmd in written.stitches:
+            cmd &= pyembroidery.COMMAND_MASK
+            if cmd == pyembroidery.COLOR_CHANGE:
+                k = min(k + 1, n - 1)
+            elif cmd == pyembroidery.STITCH:
+                per_color[k] += 1
+        if sum(per_color):
+            st.cs = per_color
+            st.sc = sum(per_color)
+    except Exception:
+        pass
+
     stitch_preview_png = _generate_stitch_preview_png(pattern, palette_colors)
     animation_data = _extract_animation_data(pattern, palette_colors)
 
     prev_buf = io.BytesIO()
     Image.fromarray(preview_rgb, mode="RGB").save(prev_buf, format="PNG")
 
-    names = {"tatami": "tatami", "contorno": "relleno que sigue el contorno",
-             "corrida": "puntada corrida"}
+    names = {"saten": "satén / cordón", "tatami": "relleno tupido 45° con base de refuerzo",
+             "contorno": "relleno que sigue el contorno", "corrida": "puntada corrida"}
     stitch_type = "Relleno por zonas · " + " + ".join(
-        names[k] for k in ("tatami", "contorno", "corrida") if k in kinds
+        names[k] for k in ("saten", "tatami", "contorno", "corrida") if k in kinds
     )
 
     return {

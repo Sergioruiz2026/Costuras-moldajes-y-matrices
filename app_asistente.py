@@ -1740,7 +1740,7 @@ def _embroidery_step() -> None:
         with col_b:
             row_sp = st.select_slider(
                 "Separación entre filas (mm)",
-                options=[0.5, 0.6, 0.75, 1.0], value=0.5, key="row_sp_sl",
+                options=[0.4, 0.5, 0.6, 0.75, 1.0], value=0.4, key="row_sp_sl",
                 help="Mayor separación = menos puntadas, relleno más abierto.",
             )
             pes_ver = st.selectbox(
