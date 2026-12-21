@@ -1,22 +1,27 @@
-"""Digitalización de rellenos raster/vectoriales para máquinas Brother PES.
+"""Digitalización de imágenes a bordado Brother PES.
 
-Pipeline con tres niveles de calidad (el primero disponible se usa):
-  1. vtracer  → vectoriza la imagen a polígonos SVG antes de generar puntadas.
-               Círculos y contornos salen perfectamente suaves.
-  2. scikit-image → find_contours() ordenado; fallback si no hay vtracer.
-  3. cv2      → findContours(); requiere opencv-python.
-  4. angle-sort → siempre disponible, bueno para formas convexas.
+Cómo funciona (v2):
+  1. La imagen se reduce a una paleta de hilos y se limpia (sin píxeles
+     sueltos ni colores intermedios del antialiasing).
+  2. Cada color produce una máscara con SOLO su zona visible. Un anillo
+     (p. ej. el borde amarillo de un escudo) es un anillo, no un disco lleno.
+  3. Cada zona conectada se borda según su grosor:
+       · línea fina        → puntada corrida por el contorno
+       · franja / anillo   → relleno paralelo al contorno (círculos que siguen
+                             la forma, sin entrar en el centro)
+       · área grande       → relleno tatami por filas, agrupado por secciones
+                             para minimizar cortes, con contorno previo.
+  4. Se agregan remates al inicio y fin de cada tramo y un corte (TRIM) antes
+     de cada salto que cruce fuera del motivo.
 """
 from __future__ import annotations
 
 import io
 import math
-import re
-import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-from PIL import Image, ImageDraw, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageFilter, UnidentifiedImageError
 
 try:
     import pyembroidery
@@ -24,36 +29,48 @@ except ImportError:
     pyembroidery = None
 
 try:
-    import cv2 as _cv2
-    _HAS_CV2 = True
-except ImportError:
-    _cv2 = None
-    _HAS_CV2 = False
+    from scipy import ndimage as _ndi
+except ImportError:  # scipy llega con scikit-image
+    _ndi = None
 
 try:
-    from skimage.measure import find_contours as _ski_contours
-    _HAS_SKIMAGE = True
+    from skimage.measure import find_contours as _find_contours
 except ImportError:
-    _ski_contours = None
-    _HAS_SKIMAGE = False
-
-try:
-    import vtracer as _vtracer
-    _HAS_VTRACER = True
-except ImportError:
-    _vtracer = None
-    _HAS_VTRACER = False
+    _find_contours = None
 
 
 MAX_IMAGE_BYTES  = 12 * 1024 * 1024
 MAX_IMAGE_PIXELS = 20_000_000
 MAX_STITCHES     = 180_000
-PIXELS_PER_MM    = 4
-STITCH_LENGTH_MM = 2.5
 HOOP_MARGIN_MM   = 5.0
-_OUTLINE_RATIO   = 0.30     # fill/bbox ratio below this → tratar como outline
-_STITCH_PES      = round(STITCH_LENGTH_MM * 10)   # largo de puntada en PES units
-_JUMP_THRESH_SQ  = 50 * 50                         # (PES units)² para decidir TRIM
+
+RES_PX_PER_MM        = 8      # resolución de trabajo de las máscaras (0,125 mm)
+PIXELS_PER_MM        = RES_PX_PER_MM
+STITCH_LENGTH_MM     = 2.5    # puntada de contorno / corrida
+FILL_STITCH_MM       = 3.0    # puntada de tatami
+MAX_STITCH_MM        = 7.0    # nunca dejar una puntada más larga que esto
+TRIM_JUMP_MM         = 2.0    # saltos mayores llevan corte de hilo
+TRAVEL_MM            = 3.0    # desplazamiento cosido permitido dentro del motivo
+LOCK_MM              = 0.4    # largo de las puntadas de remate
+PULL_COMP_PX         = 1      # compensación de tirón (≈0,12 mm de solape entre colores)
+RUN_MAX_THICK_MM     = 1.0    # más delgado que esto → solo puntada corrida
+CONTOUR_MAX_THICK_MM = 8.0    # hasta este grosor → relleno que sigue el contorno
+MIN_COLOR_SHARE      = 0.015  # colores con <1,5 % del área se funden con el más parecido
+MIN_REGION_MM2       = 0.6    # zonas menores a esto no se bordan
+MAX_HOLES_CONTOUR    = 2      # franjas con más huecos (letras dentro) → tatami
+SAME_COLOR_DIST      = 48     # distancia RGB bajo la cual dos tonos son el mismo hilo
+
+
+def _mm_to_pes(v_mm: float) -> int:
+    return round(v_mm * 10)
+
+
+def _px_to_pes(px: float) -> int:
+    return round(px * 10 / RES_PX_PER_MM)
+
+
+def _pes_to_px(pes: float) -> int:
+    return round(pes * RES_PX_PER_MM / 10)
 
 
 # ---------------------------------------------------------------------------
@@ -79,565 +96,441 @@ def _read_image(image_bytes: bytes) -> Image.Image:
 
 
 # ---------------------------------------------------------------------------
-# Cuantización raster (fallback cuando vtracer no está disponible)
+# Separación de colores: una máscara limpia por hilo
 # ---------------------------------------------------------------------------
 
-def _quantize_design(
+def _segment_colors(
     image: Image.Image,
     design_width_mm: float,
     max_colors: int,
     remove_light_background: bool,
-) -> Tuple[np.ndarray, np.ndarray, List[Tuple[int, Tuple[int, int, int]]], float, float, np.ndarray]:
+) -> Tuple[List[Tuple[Tuple[int, int, int], np.ndarray]], float, np.ndarray]:
+    """Devuelve [(rgb, máscara)], alto en mm y preview RGB de los colores."""
     src_w, src_h = image.size
     design_height_mm = design_width_mm * src_h / src_w
-    out_w = max(1, round(design_width_mm * PIXELS_PER_MM))
-    out_h = max(1, round(design_height_mm * PIXELS_PER_MM))
-    resized = image.resize((out_w, out_h), Image.Resampling.LANCZOS)
-    rgba = np.asarray(resized, dtype=np.uint8)
+    out_w = max(1, round(design_width_mm * RES_PX_PER_MM))
+    out_h = max(1, round(design_height_mm * RES_PX_PER_MM))
+    # Los colores se separan a la resolución original (o reducida si es mayor):
+    # ampliar con LANCZOS crearía tonos intermedios que no son hilos reales.
+    if src_w > out_w:
+        work = image.resize((out_w, out_h), Image.Resampling.LANCZOS)
+    else:
+        work = image
+    rgba = np.asarray(work, dtype=np.uint8)
     opaque = rgba[:, :, 3] > 16
 
     if remove_light_background:
-        light = np.all(rgba[:, :, :3] >= 235, axis=2) & opaque
-        bgmap = Image.fromarray(light.astype(np.uint8) * 255).copy()
-        bw, bh = bgmap.size
-        edge = ([(x, 0) for x in range(bw)] + [(x, bh-1) for x in range(bw)]
-                + [(0, y) for y in range(bh)] + [(bw-1, y) for y in range(bh)])
-        for pt in edge:
-            if bgmap.getpixel(pt):
-                ImageDraw.floodfill(bgmap, pt, 0)
-        connected = np.asarray(bgmap, dtype=np.uint8) == 0
-        opaque &= ~(light & connected)
+        light = np.all(rgba[:, :, :3] >= 225, axis=2) & opaque
+        labels, _ = _ndi.label(light)
+        border = np.unique(np.concatenate([
+            labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]
+        ]))
+        border = border[border > 0]
+        opaque &= ~np.isin(labels, border)
 
-    rgb_img = Image.fromarray(rgba[:, :, :3], mode="RGB")
-    quantized = rgb_img.quantize(
-        colors=min(256, max_colors + int(remove_light_background)),
-        method=Image.Quantize.MEDIANCUT,
-        dither=Image.Dither.NONE,
-    )
-    color_idx = np.asarray(quantized, dtype=np.uint8)
-    used_idx, counts = np.unique(color_idx[opaque], return_counts=True)
-    if not len(used_idx):
+    if not opaque.any():
         raise ValueError(
             "No se encontró un motivo visible. Desactiva «Eliminar fondo claro» "
             "si tu diseño es blanco o muy claro."
         )
-    palette = quantized.getpalette()
-    ordered = sorted(zip(used_idx.tolist(), counts.tolist()), key=lambda x: x[1], reverse=True)
-    color_rows = [(idx, tuple(palette[idx*3: idx*3+3])) for idx, _ in ordered]
-    preview = np.asarray(quantized.convert("RGB"), dtype=np.uint8).copy()
-    preview[~opaque] = 255
-    return color_idx, opaque, color_rows, design_width_mm, design_height_mm, preview
 
+    # Cuantizar solo los píxeles del motivo (el fondo no gasta colores)
+    pix = rgba[:, :, :3][opaque]
+    strip = Image.fromarray(pix.reshape(1, -1, 3), mode="RGB")
+    q = strip.quantize(colors=max(1, min(256, max_colors)),
+                       method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+    q_idx = np.asarray(q, dtype=np.uint8).reshape(-1)
+    pal = np.array(q.getpalette()[: 256 * 3], dtype=np.int32).reshape(-1, 3)
 
-# ---------------------------------------------------------------------------
-# Conversión de unidades  (píxeles ↔ PES units = décimas de mm)
-# ---------------------------------------------------------------------------
-
-def _px_to_pes(px: int) -> int:
-    return round(px * 10 / PIXELS_PER_MM)
-
-def _pes_to_px(pes: int) -> int:
-    return round(pes * PIXELS_PER_MM / 10)
-
-
-# ---------------------------------------------------------------------------
-# Detección de outline/contorno en máscaras raster
-# ---------------------------------------------------------------------------
-
-def _region_is_thin_outline(mask: np.ndarray) -> bool:
-    rows, cols = np.where(mask)
-    if not len(rows):
-        return False
-    bbox = (int(rows.max())-int(rows.min())+1) * (int(cols.max())-int(cols.min())+1)
-    return float(mask.sum()) / max(1, bbox) < _OUTLINE_RATIO
-
-
-# ---------------------------------------------------------------------------
-# Trazado de contornos en máscaras raster (varios métodos, mejor primero)
-# ---------------------------------------------------------------------------
-
-def _contour_pts_cv2(mask: np.ndarray, stride: int) -> List[Tuple[int, int]]:
-    u8 = mask.astype(np.uint8) * 255
-    cnts, _ = _cv2.findContours(u8, _cv2.RETR_EXTERNAL, _cv2.CHAIN_APPROX_NONE)
-    if not cnts:
-        return []
-    pts = max(cnts, key=_cv2.contourArea)[:, 0, :]
-    n = len(pts)
-    idx = list(range(0, n, stride))
-    if idx[-1] != n-1:
-        idx.append(n-1)
-    result = [(int(pts[i, 0]), int(pts[i, 1])) for i in idx]
-    if len(result) > 1:
-        result.append(result[0])
-    return result
-
-
-def _contour_pts_skimage(mask: np.ndarray, stride: int) -> List[Tuple[int, int]]:
-    """scikit-image find_contours: contorno ordenado sin necesitar OpenCV."""
-    cnts = _ski_contours(mask.astype(float), level=0.5)
-    if not cnts:
-        return []
-    pts = max(cnts, key=len)   # shape (N, 2) → (row=y, col=x)
-    n = len(pts)
-    idx = list(range(0, n, stride))
-    if idx[-1] != n-1:
-        idx.append(n-1)
-    result = [(int(pts[i, 1]), int(pts[i, 0])) for i in idx]   # (col, row) = (x, y)
-    if len(result) > 1:
-        result.append(result[0])
-    return result
-
-
-def _contour_pts_angular(mask: np.ndarray, stride: int) -> List[Tuple[int, int]]:
-    """Fallback universal: ordena por ángulo desde el centroide (bueno para formas convexas)."""
-    ys, xs = np.where(mask)
-    if not len(ys):
-        return []
-    cx, cy = float(xs.mean()), float(ys.mean())
-    order = np.argsort(np.arctan2(ys.astype(float)-cy, xs.astype(float)-cx))
-    xs_s, ys_s = xs[order], ys[order]
-    n = len(xs_s)
-    idx = list(range(0, n, stride))
-    if idx[-1] != n-1:
-        idx.append(n-1)
-    result = [(int(xs_s[i]), int(ys_s[i])) for i in idx]
-    if len(result) > 1:
-        result.append(result[0])
-    return result
-
-
-def _get_contour_points(mask: np.ndarray, stride: int) -> List[Tuple[int, int]]:
-    """cv2 → skimage → angle-sort: usa el mejor método disponible."""
-    if _HAS_CV2:
-        pts = _contour_pts_cv2(mask, stride)
-        if pts:
-            return pts
-    if _HAS_SKIMAGE:
-        pts = _contour_pts_skimage(mask, stride)
-        if pts:
-            return pts
-    return _contour_pts_angular(mask, stride)
-
-
-# ---------------------------------------------------------------------------
-# Geometría de polígonos (para el pipeline vtracer)
-# ---------------------------------------------------------------------------
-
-def _polygon_area(pts: List[Tuple[float, float]]) -> float:
-    """Área del polígono (fórmula de Shoelace)."""
-    n = len(pts)
-    s = sum(pts[i][0]*pts[(i+1)%n][1] - pts[(i+1)%n][0]*pts[i][1] for i in range(n))
-    return abs(s) / 2.0
-
-
-def _polygon_is_thin(pts_pes: List[Tuple[int, int]]) -> bool:
-    """True si el polígono ocupa < 30 % de su bounding-box → tratar como outline."""
-    if len(pts_pes) < 3:
-        return False
-    xs = [p[0] for p in pts_pes]
-    ys = [p[1] for p in pts_pes]
-    bbox = max(1.0, (max(xs)-min(xs)) * (max(ys)-min(ys)))
-    return _polygon_area(pts_pes) / bbox < _OUTLINE_RATIO
-
-
-def _sample_polygon(pts: List[Tuple[int, int]], stitch_len: int) -> List[Tuple[int, int]]:
-    """
-    Muestrea el polígono cada stitch_len unidades PES usando longitud de arco real.
-    Produce puntadas uniformemente espaciadas; funciona con cualquier forma.
-    """
-    if len(pts) < 2:
-        return list(pts)
-    result = [pts[0]]
-    carried = 0.0
-    for i in range(1, len(pts)):
-        x0, y0 = pts[i-1]
-        x1, y1 = pts[i]
-        seg = math.hypot(x1-x0, y1-y0)
-        if seg < 1e-9:
+    used, counts = np.unique(q_idx, return_counts=True)
+    total = counts.sum()
+    # Fusionar tonos casi iguales (MEDIANCUT parte un mismo rojo en varios)
+    keep: List[int] = []
+    for u, c in sorted(zip(used.tolist(), counts.tolist()), key=lambda t: -t[1]):
+        if c / total < MIN_COLOR_SHARE:
             continue
-        pos = stitch_len - carried
-        while pos <= seg:
-            t = pos / seg
-            result.append((round(x0 + (x1-x0)*t), round(y0 + (y1-y0)*t)))
-            pos += stitch_len
-        carried = seg - (pos - stitch_len)
-    return result
+        if any(((pal[u] - pal[k]) ** 2).sum() < SAME_COLOR_DIST ** 2 for k in keep):
+            continue
+        keep.append(u)
+    if not keep:
+        keep = [int(used[np.argmax(counts)])]
+    keep_arr = np.array(keep)
+    # Colores minoritarios (bordes antialias, ruido JPG) → color conservado más cercano
+    dist = ((pal[used][:, None, :] - pal[keep_arr][None, :, :]) ** 2).sum(axis=2)
+    remap = {int(u): int(keep_arr[np.argmin(d)]) for u, d in zip(used, dist)}
+    q_idx = np.vectorize(remap.get, otypes=[np.uint8])(q_idx)
 
-
-def _polygon_to_mask(
-    pts_pes: List[Tuple[int, int]],
-    width_px: int,
-    height_px: int,
-) -> np.ndarray:
-    """Rasteriza un polígono (coordenadas PES) a una máscara booleana (píxeles)."""
-    pts_px = [(_pes_to_px(x), _pes_to_px(y)) for x, y in pts_pes]
-    img = Image.new("L", (width_px, height_px), 0)
-    if len(pts_px) >= 3:
-        ImageDraw.Draw(img).polygon(pts_px, fill=255)
-    return np.asarray(img, dtype=bool)
-
-
-# ---------------------------------------------------------------------------
-# Vectorización vtracer → polígonos por color
-# ---------------------------------------------------------------------------
-
-def _parse_svg_polygon_paths(d: str) -> List[List[Tuple[float, float]]]:
-    """Parsea el atributo d de SVG en modo polígono.
-
-    Soporta M/L/Z (absolutos) y m/l/z (relativos).
-    vtracer 1.0.0 emite M absoluto + l relativos, p. ej.: M92,28l17,0l-4,17...
-    """
-    sub_paths: List[List[Tuple[float, float]]] = []
-    current: List[Tuple[float, float]] = []
-    toks = re.findall(r'[MmLlZz]|[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?', d)
-    cur_x = cur_y = 0.0
-    i = 0
-    while i < len(toks):
-        t = toks[i]; i += 1
-        if t in ('M', 'm'):
-            if current:
-                sub_paths.append(current)
-            current = []
-            if i + 1 < len(toks):
-                dx, dy = float(toks[i]), float(toks[i+1]); i += 2
-                if t == 'M':
-                    cur_x, cur_y = dx, dy
-                else:
-                    cur_x += dx; cur_y += dy
-                current.append((cur_x, cur_y))
-        elif t in ('L', 'l'):
-            if i + 1 < len(toks):
-                dx, dy = float(toks[i]), float(toks[i+1]); i += 2
-                if t == 'L':
-                    cur_x, cur_y = dx, dy
-                else:
-                    cur_x += dx; cur_y += dy
-                current.append((cur_x, cur_y))
-        elif t in ('Z', 'z'):
-            if current:
-                current.append(current[0])      # cerrar el bucle
-                sub_paths.append(current)
-                if current:
-                    cur_x, cur_y = current[0]   # reset posición al inicio del sub-path
-                current = []
-    if current:
-        sub_paths.append(current)
-    return sub_paths
-
-
-_ColorGroup = Dict[str, Any]   # {"color": (r,g,b), "paths": [[(pes_x,pes_y),...]]}
-
-
-def _vectorize_image(
-    image: Image.Image,
-    design_width_mm: float,
-    max_colors: int,
-    remove_light_background: bool,
-) -> Optional[Tuple[List[_ColorGroup], int, int, float, float]]:
-    """
-    Convierte la imagen a polígonos ordenados por color usando vtracer.
-
-    Retorna (color_groups, img_w_px, img_h_px, actual_width_mm, actual_height_mm)
-    o None si vtracer no está disponible o no produce resultados válidos.
-
-    Los polígonos de cada grupo ya están en unidades PES (décimas de mm) y en
-    orden de recorrido continuo → ideal para bordar círculos y contornos.
-    """
-    if not _HAS_VTRACER:
-        return None
-
-    src_w, src_h = image.size
-    actual_height_mm = design_width_mm * src_h / src_w
-    w_px = max(1, round(design_width_mm * PIXELS_PER_MM))
-    h_px = max(1, round(actual_height_mm * PIXELS_PER_MM))
-
-    resized = image.resize((w_px, h_px), Image.Resampling.LANCZOS).convert("RGB")
-    buf = io.BytesIO()
-    resized.save(buf, format="PNG")
-
-    # vtracer 1.0.0 usa Config + convert_bytes (API distinta de versiones anteriores)
-    try:
-        cfg = _vtracer.Config(
-            mode="polygon",        # M/L/Z → fácil de parsear, suficiente para bordado
-            hierarchical="stacked",
-            filter_speckle=4,
-            color_precision=6,
-            layer_difference=16,
-            corner_threshold=60,
-            length_threshold=4.0,
-            max_iterations=10,
-            splice_threshold=45,
-            path_precision=3,
-            max_colors=max_colors,
+    BG = 255
+    index_img = np.full(opaque.shape, BG, dtype=np.uint8)
+    index_img[opaque] = q_idx
+    if index_img.shape != (out_h, out_w):
+        index_img = np.asarray(
+            Image.fromarray(index_img, mode="L").resize((out_w, out_h), Image.Resampling.NEAREST),
+            dtype=np.uint8,
         )
-        svg_str = cfg.convert_bytes(buf.getvalue())
-    except Exception:
+    # Filtro de moda: elimina el halo de 1-2 px entre colores y suaviza bordes
+    index_img = np.asarray(
+        Image.fromarray(index_img, mode="L").filter(ImageFilter.ModeFilter(5)),
+        dtype=np.uint8,
+    )
+
+    min_px = MIN_REGION_MM2 * RES_PX_PER_MM ** 2
+    layers: List[Tuple[Tuple[int, int, int], np.ndarray]] = []
+    for idx in keep:
+        mask = index_img == idx
+        labels, nlab = _ndi.label(mask)
+        if nlab:
+            sizes = _ndi.sum(mask, labels, range(1, nlab + 1))
+            small = np.flatnonzero(sizes < min_px) + 1
+            if small.size:
+                mask &= ~np.isin(labels, small)
+        if mask.any():
+            layers.append((tuple(int(v) for v in pal[idx]), mask))
+
+    if not layers:
+        raise ValueError(
+            "No se encontró un motivo visible. Prueba con una imagen de formas más grandes."
+        )
+
+    # Tras la limpieza, un color que quedó casi vacío se suma al más parecido
+    total_px = sum(int(m.sum()) for _, m in layers)
+    while len(layers) > 1:
+        areas = [int(m.sum()) for _, m in layers]
+        i = int(np.argmin(areas))
+        if areas[i] / total_px >= MIN_COLOR_SHARE:
+            break
+        rgb_i, m_i = layers.pop(i)
+        j = min(range(len(layers)), key=lambda k: sum(
+            (a - b) ** 2 for a, b in zip(layers[k][0], rgb_i)))
+        layers[j] = (layers[j][0], layers[j][1] | m_i)
+
+    preview = np.full((out_h, out_w, 3), 255, dtype=np.uint8)
+    for rgb, mask in layers:
+        preview[mask] = rgb
+    return layers, design_height_mm, preview
+
+
+# ---------------------------------------------------------------------------
+# Emisor de puntadas con remates, cortes y contadores
+# ---------------------------------------------------------------------------
+
+class _Stitcher:
+    def __init__(self, pattern: Any, n_colors: int):
+        self.p = pattern
+        self.pos: Optional[Tuple[int, int]] = None
+        self.sc = 0
+        self.tc = 0
+        self.cs = [0] * n_colors
+        self.tm = [0.0] * n_colors
+        self.ct = [0] * n_colors
+        self.ci = 0
+        self._need_tie_in = True
+        self._last_dir: Optional[Tuple[float, float]] = None
+        self.ox = 0  # origen (px) de la zona recortada que se está bordando
+        self.oy = 0
+
+    def pes(self, x_px: float, y_px: float) -> Tuple[int, int]:
+        return _px_to_pes(x_px + self.ox), _px_to_pes(y_px + self.oy)
+
+    # -- primitivas ---------------------------------------------------------
+    def _raw_stitch(self, x: float, y: float) -> None:
+        tgt = (round(x), round(y))
+        if self.pos is not None:
+            self.tm[self.ci] += math.hypot(tgt[0] - self.pos[0], tgt[1] - self.pos[1]) / 10
+        self.p.add_stitch_absolute(pyembroidery.STITCH, *tgt)
+        self.sc += 1
+        self.cs[self.ci] += 1
+        if self.sc > MAX_STITCHES:
+            raise ValueError("El diseño genera demasiadas puntadas. Reduce el tamaño.")
+        self.pos = tgt
+
+    def _tie_off(self) -> None:
+        if self.pos is None or self._last_dir is None:
+            return
+        ux, uy = self._last_dir
+        d = _mm_to_pes(LOCK_MM)
+        x, y = self.pos
+        for k in (1, 0, 1, 0):
+            self._raw_stitch(x - ux * d * k, y - uy * d * k)
+
+    def trim(self) -> None:
+        self._tie_off()
+        self.p.trim()
+        self.tc += 1
+        self.ct[self.ci] += 1
+        self._need_tie_in = True
+
+    def new_color(self, ci: int) -> None:
+        if ci > 0:
+            self._tie_off()
+            self.p.trim()
+            self.p.color_change()
+        self.ci = ci
+        self._need_tie_in = True
+        self._last_dir = None
+
+    def jump(self, tgt: Tuple[int, int]) -> None:
+        self.p.add_stitch_absolute(pyembroidery.JUMP, *tgt)
+        self.pos = tgt
+        self._need_tie_in = True
+
+    def stitch_to(self, tgt: Tuple[int, int]) -> None:
+        if self.pos is None:
+            self.jump(tgt)
+            return
+        dx, dy = tgt[0] - self.pos[0], tgt[1] - self.pos[1]
+        length = math.hypot(dx, dy)
+        if length < 1:
+            return
+        ux, uy = dx / length, dy / length
+        if self._need_tie_in:
+            d = _mm_to_pes(LOCK_MM)
+            x, y = self.pos
+            for k in (1, 0, 1, 0):
+                self._raw_stitch(x + ux * d * k, y + uy * d * k)
+            self._need_tie_in = False
+        max_len = _mm_to_pes(MAX_STITCH_MM)
+        parts = max(1, math.ceil(length / max_len))
+        x0, y0 = self.pos
+        for k in range(1, parts + 1):
+            self._raw_stitch(x0 + dx * k / parts, y0 + dy * k / parts)
+        self._last_dir = (ux, uy)
+
+    def travel_to(self, tgt: Tuple[int, int], inside: bool) -> None:
+        """Llega al inicio de un tramo: cose si el camino va por dentro y es corto,
+        si no corta el hilo y salta."""
+        if self.pos is None:
+            self.jump(tgt)
+            return
+        d = math.hypot(tgt[0] - self.pos[0], tgt[1] - self.pos[1])
+        if d < 1:
+            return
+        if (inside and d <= _mm_to_pes(TRAVEL_MM)) or d <= _mm_to_pes(0.8):
+            self.stitch_to(tgt)
+            return
+        if d > _mm_to_pes(TRIM_JUMP_MM):
+            self.trim()
+        self.jump(tgt)
+
+
+def _segment_inside(st: "_Stitcher", mask: np.ndarray, a_pes: Tuple[int, int],
+                    b_pes: Tuple[int, int]) -> bool:
+    """True si el segmento (unidades PES) va por dentro de la máscara local."""
+    ax, ay = a_pes[0] * RES_PX_PER_MM / 10 - st.ox, a_pes[1] * RES_PX_PER_MM / 10 - st.oy
+    bx, by = b_pes[0] * RES_PX_PER_MM / 10 - st.ox, b_pes[1] * RES_PX_PER_MM / 10 - st.oy
+    n = max(2, int(math.hypot(bx - ax, by - ay)) + 1)
+    xs = np.round(np.linspace(ax, bx, n)).astype(int)
+    ys = np.round(np.linspace(ay, by, n)).astype(int)
+    if xs.min() < 0 or ys.min() < 0 or xs.max() >= mask.shape[1] or ys.max() >= mask.shape[0]:
+        return False
+    return bool(mask[ys, xs].all())
+
+
+# ---------------------------------------------------------------------------
+# Geometría auxiliar
+# ---------------------------------------------------------------------------
+
+def _resample_closed(pts: np.ndarray, step: float) -> np.ndarray:
+    """Remuestrea una curva cerrada (N,2) cada `step` unidades de arco."""
+    if len(pts) < 3:
+        return pts
+    if not np.allclose(pts[0], pts[-1]):
+        pts = np.vstack([pts, pts[:1]])
+    seg = np.hypot(*np.diff(pts, axis=0).T)
+    cum = np.concatenate([[0.0], np.cumsum(seg)])
+    total = cum[-1]
+    if total < step:
+        return pts
+    n = max(3, int(round(total / step)))
+    t = np.linspace(0, total, n + 1)
+    x = np.interp(t, cum, pts[:, 0])
+    y = np.interp(t, cum, pts[:, 1])
+    return np.stack([x, y], axis=1)
+
+
+def _contours_at(field: np.ndarray, level: float) -> List[np.ndarray]:
+    """Curvas cerradas (x,y en px) donde `field` = level. field debe tener borde 0."""
+    out = []
+    for c in _find_contours(field, level):
+        if len(c) >= 4:
+            out.append(np.stack([c[:, 1], c[:, 0]], axis=1))  # (row,col) → (x,y)
+    return out
+
+
+def _rotate_to_nearest(curve: np.ndarray, pos_px: Optional[Tuple[float, float]]) -> np.ndarray:
+    """Empieza la curva cerrada en el punto más cercano a la posición actual."""
+    closed = np.allclose(curve[0], curve[-1])
+    body = curve[:-1] if closed else curve
+    if pos_px is not None and len(body):
+        i = int(np.argmin(((body - np.array(pos_px)) ** 2).sum(axis=1)))
+        body = np.roll(body, -i, axis=0)
+    return np.vstack([body, body[:1]])
+
+
+# ---------------------------------------------------------------------------
+# Tipos de puntada
+# ---------------------------------------------------------------------------
+
+def _pos_px(st: _Stitcher) -> Optional[Tuple[float, float]]:
+    if st.pos is None:
         return None
+    return st.pos[0] * RES_PX_PER_MM / 10 - st.ox, st.pos[1] * RES_PX_PER_MM / 10 - st.oy
 
-    try:
-        root = ET.fromstring(svg_str)
-    except ET.ParseError:
-        return None
 
-    # vtracer 1.0.0: dimensiones como atributos width/height (no viewBox)
-    svg_w = float(root.get("width", w_px))
-    svg_h = float(root.get("height", h_px))
-    # Si el SVG tiene dimensiones distintas a la imagen redimensionada, ajustar escala
-    scale_x = w_px / max(1.0, svg_w)
-    scale_y = h_px / max(1.0, svg_h)
-
-    colors_map: Dict[Tuple[int,int,int], List[List[Tuple[int,int]]]] = {}
-    color_areas: Dict[Tuple[int,int,int], float] = {}
-
-    for elem in root.iter():
-        tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
-        if tag != "path":
-            continue
-        raw = (elem.get("fill", "") + " " + elem.get("style", "")).lower()
-        # vtracer 1.0.0 emite fill="#RRGGBB"
-        m2 = re.search(r'#([0-9a-f]{6})', raw)
-        if m2:
-            h = m2.group(1)
-            r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+def _run_curves(st: _Stitcher, curves: List[np.ndarray], travel_mask: np.ndarray,
+                step_px: float) -> None:
+    """Borda una lista de curvas cerradas, eligiendo siempre la más cercana."""
+    pending = [c for c in curves if len(c) >= 3]
+    while pending:
+        here = _pos_px(st)
+        if here is None:
+            k = 0
         else:
-            m = re.search(r'rgb\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)', raw)
-            if not m:
-                continue
-            r, g, b = int(m.group(1)), int(m.group(2)), int(m.group(3))
-
-        if remove_light_background and r >= 235 and g >= 235 and b >= 235:
-            continue
-
-        for sub in _parse_svg_polygon_paths(elem.get("d", "")):
-            if len(sub) < 3:
-                continue
-            # Aplicar escala si el SVG no coincide exactamente con la imagen
-            pts = [
-                (_px_to_pes(round(x * scale_x)), _px_to_pes(round(y * scale_y)))
-                for x, y in sub
-            ]
-            color = (r, g, b)
-            colors_map.setdefault(color, []).append(pts)
-            color_areas[color] = color_areas.get(color, 0.0) + _polygon_area(pts)
-
-    if not colors_map:
-        return None
-
-    sorted_colors = sorted(color_areas, key=lambda c: color_areas[c], reverse=True)
-    groups: List[_ColorGroup] = [
-        {"color": c, "paths": colors_map[c]}
-        for c in sorted_colors[:max_colors]
-    ]
-    return groups, w_px, h_px, design_width_mm, actual_height_mm
+            k = int(np.argmin([
+                ((c[:-1] - np.array(here)) ** 2).sum(axis=1).min() for c in pending
+            ]))
+        curve = _rotate_to_nearest(pending.pop(k), here)
+        curve = _resample_closed(curve, step_px)
+        pts = [st.pes(x, y) for x, y in curve]
+        start = pts[0]
+        inside = st.pos is not None and _segment_inside(st, travel_mask, st.pos, start)
+        st.travel_to(start, inside)
+        for p in pts[1:]:
+            st.stitch_to(p)
 
 
-# ---------------------------------------------------------------------------
-# Relleno raster boustrophedon (compartido por ambos pipelines)
-# ---------------------------------------------------------------------------
+def _emit_running_outline(st: _Stitcher, comp: np.ndarray) -> None:
+    padded = np.pad(comp.astype(float), 1)
+    curves = [c - 1 for c in _contours_at(padded, 0.5)]
+    _run_curves(st, curves, np.ones_like(comp, dtype=bool), STITCH_LENGTH_MM * RES_PX_PER_MM)
+
+
+def _emit_contour_fill(st: _Stitcher, comp: np.ndarray, spacing_px: float) -> None:
+    """Relleno paralelo al contorno: curvas a distancia constante del borde,
+    de afuera hacia adentro. En un anillo produce solo círculos dentro del anillo."""
+    padded = np.pad(comp, 1)
+    dist = _ndi.distance_transform_edt(padded)
+    dmax = float(dist.max())
+    travel = _ndi.binary_dilation(comp, iterations=1)
+    level = min(spacing_px / 2, dmax * 0.5)
+    step = STITCH_LENGTH_MM * RES_PX_PER_MM * 0.8
+    while level < dmax:
+        curves = [c - 1 for c in _contours_at(dist, level)]
+        _run_curves(st, curves, travel, step)
+        level += spacing_px
+
 
 def _sample_rows_for_fill(mask: np.ndarray, row_stride: int) -> List[int]:
-    sampled = set(range(0, mask.shape[0], row_stride))
+    """Filas a bordar: cada row_stride y además una fila en cada franja
+    horizontal delgada que quedaría entre filas regulares."""
+    sampled = set(range(row_stride // 2, mask.shape[0], row_stride))
     active = np.flatnonzero(mask.any(axis=1))
     if active.size:
         breaks = np.flatnonzero(np.diff(active) > 1) + 1
         for grp in np.split(active, breaks):
-            mid = int((int(grp[0]) + int(grp[-1])) // 2)
-            if not any(int(grp[0]) <= r <= int(grp[-1]) for r in sampled):
-                sampled.add(mid)
+            lo, hi = int(grp[0]), int(grp[-1])
+            if not any(lo <= r <= hi for r in sampled):
+                sampled.add((lo + hi) // 2)
     return sorted(sampled)
 
 
-def _jump_crosses_gap(
-    mask: np.ndarray,
-    prev: Tuple[int, int],
-    tgt: Tuple[int, int],
-) -> bool:
-    """True si un salto horizontal cruzaría píxeles no cosidos (indica que se debe TRIM)."""
-    px0, py0 = _pes_to_px(prev[0]), _pes_to_px(prev[1])
-    px1, py1 = _pes_to_px(tgt[0]),  _pes_to_px(tgt[1])
-    if py0 != py1 or not 0 <= py0 < mask.shape[0]:
-        return False
-    l, r = sorted((px0, px1))
-    if r - l <= 1:
-        return False
-    return not bool(mask[py0, l:r+1].all())
+def _emit_tatami(st: _Stitcher, comp: np.ndarray, spacing_px: float) -> None:
+    """Relleno por filas agrupado en secciones (pocas interrupciones)."""
+    stride = max(1, int(round(spacing_px)))
+    rows = _sample_rows_for_fill(comp, stride)
+    spans: List[List[Tuple[int, int]]] = []
+    for y in rows:
+        r = comp[y].astype(np.int8)
+        ch = np.diff(np.pad(r, (1, 1)))
+        starts = np.flatnonzero(ch == 1)
+        ends = np.flatnonzero(ch == -1) - 1
+        spans.append([(int(a), int(b)) for a, b in zip(starts, ends)])
+    used = [[False] * len(s) for s in spans]
+    travel = _ndi.binary_dilation(comp, iterations=1)
+    fill_len = FILL_STITCH_MM * RES_PX_PER_MM
+
+    def stitch_span(ri: int, si: int, left_to_right: bool) -> None:
+        a, b = spans[ri][si]
+        y = rows[ri]
+        if b - a < 2:
+            a, b = a - 1, b + 1
+        offset = (ri % 3) * fill_len / 3  # escalonado tipo ladrillo
+        xs = [x for x in np.arange(a + offset, b, fill_len) if x > a + 1]
+        xs = [a] + xs + [b]
+        if not left_to_right:
+            xs = xs[::-1]
+        start = st.pes(xs[0], y)
+        inside = st.pos is not None and _segment_inside(st, travel, st.pos, start)
+        st.travel_to(start, inside)
+        for x in xs[1:]:
+            st.stitch_to(st.pes(x, y))
+
+    remaining = sum(len(s) for s in spans)
+    while remaining:
+        # Inicio de sección: el tramo libre más cercano (o el primero)
+        here = _pos_px(st)
+        best = None
+        for ri, row_spans in enumerate(spans):
+            for si, (a, b) in enumerate(row_spans):
+                if used[ri][si]:
+                    continue
+                if here is None:
+                    best = (0.0, ri, si)
+                    break
+                d = min(math.hypot(a - here[0], rows[ri] - here[1]),
+                        math.hypot(b - here[0], rows[ri] - here[1]))
+                if best is None or d < best[0]:
+                    best = (d, ri, si)
+            if here is None and best is not None:
+                break
+        _, ri, si = best
+        a, b = spans[ri][si]
+        ltr = True if here is None else abs(a - here[0]) <= abs(b - here[0])
+        while True:
+            used[ri][si] = True
+            remaining -= 1
+            stitch_span(ri, si, ltr)
+            end_x = spans[ri][si][1] if ltr else spans[ri][si][0]
+            a0, b0 = spans[ri][si]
+            nxt = None
+            for nri in (ri + 1, ri - 1):
+                if not 0 <= nri < len(spans):
+                    continue
+                for nsi, (a1, b1) in enumerate(spans[nri]):
+                    if used[nri][nsi] or b1 < a0 - stride or a1 > b0 + stride:
+                        continue
+                    near = b1 if ltr else a1
+                    d = abs(near - end_x)
+                    if nxt is None or d < nxt[0]:
+                        nxt = (d, nri, nsi)
+                if nxt is not None:
+                    break
+            if nxt is None:
+                break
+            _, ri, si = nxt
+            ltr = not ltr
 
 
-# ---------------------------------------------------------------------------
-# Primitivas de emisión de puntadas (compartidas por ambos pipelines)
-# ---------------------------------------------------------------------------
-
-def _emit_contour(
-    pattern: Any,
-    pts_pes: List[Tuple[int, int]],
-    ci: int, last_pos: Optional[Tuple[int, int]],
-    sc: int, tc: int,
-    cs: List[int], tm: List[float], ct: List[int],
-) -> Tuple[Optional[Tuple[int, int]], int, int]:
-    """Emite puntadas a lo largo de una secuencia ordenada de puntos (outline/contorno)."""
-    for i, tgt in enumerate(pts_pes):
-        if i == 0:
-            if last_pos is not None:
-                dx, dy = tgt[0]-last_pos[0], tgt[1]-last_pos[1]
-                if dx*dx + dy*dy > _JUMP_THRESH_SQ:
-                    pattern.trim(); tc += 1; ct[ci] += 1
-            pattern.add_stitch_absolute(pyembroidery.JUMP, *tgt)
-        else:
-            pattern.add_stitch_absolute(pyembroidery.STITCH, *tgt)
-            sc += 1; cs[ci] += 1
-            if last_pos:
-                tm[ci] += math.hypot(tgt[0]-last_pos[0], tgt[1]-last_pos[1]) / 10
-            if sc > MAX_STITCHES:
-                raise ValueError("El diseño genera demasiadas puntadas. Reduce el tamaño.")
-        last_pos = tgt
-    return last_pos, sc, tc
+def _emit_region(st: _Stitcher, comp: np.ndarray, thick_mm: float, spacing_px: float) -> str:
+    if thick_mm <= RUN_MAX_THICK_MM:
+        _emit_running_outline(st, comp)
+        return "corrida"
+    if thick_mm <= CONTOUR_MAX_THICK_MM and _count_holes(comp) <= MAX_HOLES_CONTOUR:
+        # Franja/anillo simple (p. ej. el borde de un escudo): sigue la forma
+        _emit_contour_fill(st, comp, spacing_px)
+        return "contorno"
+    _emit_running_outline(st, comp)  # contorno previo: borde limpio y estabiliza
+    _emit_tatami(st, comp, spacing_px)
+    return "tatami"
 
 
-def _emit_fill(
-    pattern: Any,
-    mask: np.ndarray,
-    row_stride: int, stitch_stride: int,
-    ci: int, last_pos: Optional[Tuple[int, int]],
-    sc: int, tc: int,
-    cs: List[int], tm: List[float], ct: List[int],
-) -> Tuple[Optional[Tuple[int, int]], int, int]:
-    """Relleno boustrophedon (scanline en zigzag) para un área sólida."""
-    for rn, y in enumerate(_sample_rows_for_fill(mask, row_stride)):
-        row = mask[y]
-        changes = np.diff(np.pad(row.astype(np.int8), (1, 1)))
-        spans = list(zip(
-            np.flatnonzero(changes == 1).tolist(),
-            (np.flatnonzero(changes == -1) - 1).tolist(),
-        ))
-        reverse = rn % 2 == 1
-        if reverse:
-            spans.reverse()
-
-        for start, end in spans:
-            xs = list(range(start, end+1, stitch_stride))
-            if not xs or xs[-1] != end:
-                xs.append(end)
-            if start == end:
-                xs = [max(0, start-1), min(mask.shape[1]-1, end+1)]
-            if reverse:
-                xs.reverse()
-
-            for pn, x in enumerate(xs):
-                tgt = (_px_to_pes(x), _px_to_pes(y))
-                if pn == 0:
-                    if last_pos is not None:
-                        dx, dy = tgt[0]-last_pos[0], tgt[1]-last_pos[1]
-                        if dx*dx+dy*dy > _JUMP_THRESH_SQ or _jump_crosses_gap(mask, last_pos, tgt):
-                            pattern.trim(); tc += 1; ct[ci] += 1
-                    pattern.add_stitch_absolute(pyembroidery.JUMP, *tgt)
-                else:
-                    pattern.add_stitch_absolute(pyembroidery.STITCH, *tgt)
-                    sc += 1; cs[ci] += 1
-                    if last_pos:
-                        tm[ci] += math.hypot(tgt[0]-last_pos[0], tgt[1]-last_pos[1]) / 10
-                    if sc > MAX_STITCHES:
-                        raise ValueError("El diseño genera demasiadas puntadas. Reduce el tamaño.")
-                last_pos = tgt
-    return last_pos, sc, tc
+def _count_holes(comp: np.ndarray) -> int:
+    _, n_bg = _ndi.label(~np.pad(comp, 1))
+    return n_bg - 1
 
 
-# ---------------------------------------------------------------------------
-# Detección de formas circulares/elípticas
-# ---------------------------------------------------------------------------
-
-def _is_circular_shape(mask: np.ndarray) -> bool:
-    """True si la máscara es aproximadamente un círculo o elipse."""
-    rows, cols = np.where(mask)
-    if not len(rows):
-        return False
-    bbox_h = int(rows.max()) - int(rows.min()) + 1
-    bbox_w = int(cols.max()) - int(cols.min()) + 1
-    # Relación de aspecto (1 = cuadrado, bueno para círculos)
-    aspect = min(bbox_h, bbox_w) / max(1.0, max(bbox_h, bbox_w))
-    if aspect < 0.70:
-        return False  # demasiado alargado para ser un círculo
-    # Un círculo ocupa π/4 ≈ 0.785 de su bounding-box
-    fill = float(mask.sum()) / max(1, bbox_h * bbox_w)
-    return 0.55 <= fill <= 0.95
-
-
-# ---------------------------------------------------------------------------
-# Relleno concéntrico para círculos y elipses
-# ---------------------------------------------------------------------------
-
-def _emit_concentric_fill(
-    pattern: Any,
-    mask: np.ndarray,
-    row_stride: int,
-    stitch_stride: int,
-    ci: int,
-    last_pos: Optional[Tuple[int, int]],
-    sc: int, tc: int,
-    cs: List[int], tm: List[float], ct: List[int],
-) -> Tuple[Optional[Tuple[int, int]], int, int]:
-    """
-    Rellena formas circulares/elípticas con puntadas concéntricas.
-    Genera anillos desde el borde exterior hacia el centro, alternando
-    el sentido (horario / antihorario) para mínimos saltos de hilo.
-    """
-    rows, cols = np.where(mask)
-    if not len(rows):
-        return last_pos, sc, tc
-
-    cy = (float(rows.min()) + float(rows.max())) / 2.0
-    cx = (float(cols.min()) + float(cols.max())) / 2.0
-    max_r = float(np.sqrt(((rows.astype(float) - cy) ** 2 +
-                           (cols.astype(float) - cx) ** 2)).max())
-
-    r = max_r
-    ring_idx = 0
-
-    while r >= 0:
-        if r < 0.5:
-            # Punto central
-            ipx, ipy = round(cx), round(cy)
-            if 0 <= ipy < mask.shape[0] and 0 <= ipx < mask.shape[1] and mask[ipy, ipx]:
-                tgt = (_px_to_pes(ipx), _px_to_pes(ipy))
-                if last_pos is not None:
-                    dx, dy = tgt[0] - last_pos[0], tgt[1] - last_pos[1]
-                    if dx * dx + dy * dy > _JUMP_THRESH_SQ:
-                        pattern.trim(); tc += 1; ct[ci] += 1
-                pattern.add_stitch_absolute(pyembroidery.JUMP, *tgt)
-                pattern.add_stitch_absolute(pyembroidery.STITCH, *tgt)
-                sc += 1; cs[ci] += 1
-                if last_pos:
-                    tm[ci] += math.hypot(tgt[0] - last_pos[0], tgt[1] - last_pos[1]) / 10
-                last_pos = tgt
-                if sc > MAX_STITCHES:
-                    raise ValueError("El diseño genera demasiadas puntadas. Reduce el tamaño.")
-            break
-
-        circ_px = 2.0 * math.pi * r
-        n_pts = max(4, round(circ_px / max(1, stitch_stride)))
-        # Alternar sentido del recorrido (antihorario / horario)
-        start_angle = 0.0 if ring_idx % 2 == 0 else math.pi
-        direction = 1 if ring_idx % 2 == 0 else -1
-
-        pts_px = []
-        for i in range(n_pts):
-            angle = start_angle + direction * 2.0 * math.pi * i / n_pts
-            px = cx + r * math.cos(angle)
-            py = cy + r * math.sin(angle)
-            ipx, ipy = round(px), round(py)
-            if 0 <= ipy < mask.shape[0] and 0 <= ipx < mask.shape[1] and mask[ipy, ipx]:
-                pts_px.append((ipx, ipy))
-
-        if pts_px:
-            pts_px.append(pts_px[0])  # cerrar el anillo
-            pts_pes = [(_px_to_pes(x), _px_to_pes(y)) for x, y in pts_px]
-            last_pos, sc, tc = _emit_contour(
-                pattern, pts_pes, ci, last_pos, sc, tc, cs, tm, ct
-            )
-
-        r -= row_stride
-        ring_idx += 1
-
-    return last_pos, sc, tc
+def _region_thickness_mm(comp: np.ndarray) -> float:
+    return 2 * float(_ndi.distance_transform_edt(np.pad(comp, 1)).max()) / RES_PX_PER_MM
 
 
 # ---------------------------------------------------------------------------
@@ -686,7 +579,7 @@ def _generate_stitch_preview_png(
     def ty(v: float) -> int:
         return margin + round((v - min_y) / range_y * dh)
 
-    img = Image.new("RGB", (pw, ph), (250, 250, 250))
+    img = Image.new("RGB", (pw, ph), (58, 60, 66))  # tela oscura: se ven hilos claros
     draw_ctx = ImageDraw.Draw(img)
 
     color_idx = 0
@@ -783,6 +676,7 @@ def _extract_animation_data(
     }
 
 
+
 # ---------------------------------------------------------------------------
 # Función principal
 # ---------------------------------------------------------------------------
@@ -797,16 +691,15 @@ def digitize_image_to_pes(
     remove_light_background: bool = True,
     pes_version: int = 6,
 ) -> Dict[str, Any]:
-    """Convierte una imagen raster en un archivo de bordado Brother PES.
-
-    Si vtracer está instalado vectoriza la imagen primero (mejor calidad en
-    círculos y contornos); de lo contrario usa cuantización raster con trazado
-    de contornos vía scikit-image, cv2 o angle-sort según disponibilidad.
-    La firma de la función es idéntica a la versión anterior.
-    """
+    """Convierte una imagen raster en un archivo de bordado Brother PES."""
     if pyembroidery is None:
         raise ValueError(
             "Falta la dependencia pyembroidery. Instala los paquetes de requirements.txt "
+            "y reinicia la aplicación."
+        )
+    if _ndi is None or _find_contours is None:
+        raise ValueError(
+            "Falta scikit-image (incluye scipy). Instala los paquetes de requirements.txt "
             "y reinicia la aplicación."
         )
 
@@ -834,145 +727,120 @@ def digitize_image_to_pes(
         raise ValueError("La versión PES debe ser 1 o 6.")
 
     image = _read_image(image_bytes)
-    row_stride    = max(2, round(row_spacing_mm * PIXELS_PER_MM))
-    stitch_stride = max(1, round(STITCH_LENGTH_MM * PIXELS_PER_MM))
-
-    # ---- Intentar pipeline vectorial (vtracer) ----------------------------
-    vec = _vectorize_image(image, design_width_mm, max_colors, remove_light_background)
-
-    if vec is not None:
-        color_groups, img_w_px, img_h_px, actual_width_mm, actual_height_mm = vec
-        palette_colors = [cg["color"] for cg in color_groups]
-        preview_rgb = np.asarray(
-            image.resize((img_w_px, img_h_px), Image.Resampling.LANCZOS).convert("RGB"),
-            dtype=np.uint8,
-        )
-        raster_data = None
-        stitch_type = "Vectorial (vtracer) · contorno continuo + relleno"
-    else:
-        # ---- Fallback: cuantización raster -----------------------------------
-        raster_data = _quantize_design(image, design_width_mm, max_colors, remove_light_background)
-        color_idx, opaque, colors, actual_width_mm, actual_height_mm, preview_rgb = raster_data
-        img_h_px, img_w_px = color_idx.shape
-        palette_colors = [c for _, c in colors]
-        color_groups = None
-        stitch_type = "Raster · contorno continuo + relleno por filas"
-
+    src_w, src_h = image.size
+    actual_height_mm = design_width_mm * src_h / src_w
     if actual_height_mm > hoop_height_mm - 2 * HOOP_MARGIN_MM:
         raise ValueError(
             f"El diseño mide aprox. {actual_height_mm:.1f} mm de alto "
             "y no cabe en el bastidor con margen. Reduce su ancho."
         )
 
+    layers, actual_height_mm, preview_rgb = _segment_colors(
+        image, design_width_mm, max_colors, remove_light_background
+    )
+    spacing_px = row_spacing_mm * RES_PX_PER_MM
+    min_px = MIN_REGION_MM2 * RES_PX_PER_MM ** 2
+
+    # Separar cada color en zonas conectadas (recortadas a su caja) y clasificarlas
+    plan = []
+    for rgb, mask in layers:
+        # Compensación de tirón: solapa levemente con los colores vecinos
+        grown = _ndi.binary_dilation(mask, iterations=PULL_COMP_PX) if PULL_COMP_PX else mask
+        labels, nlab = _ndi.label(grown)
+        regions = []
+        fill_area = 0
+        total = 0
+        for li, sl in enumerate(_ndi.find_objects(labels), start=1):
+            if sl is None:
+                continue
+            y0, x0 = max(0, sl[0].start - 2), max(0, sl[1].start - 2)
+            y1 = min(labels.shape[0], sl[0].stop + 2)
+            x1 = min(labels.shape[1], sl[1].stop + 2)
+            comp = labels[y0:y1, x0:x1] == li
+            area = int(comp.sum())
+            if area < min_px:
+                continue
+            thick = _region_thickness_mm(comp)
+            if thick > CONTOUR_MAX_THICK_MM:
+                fill_area += area
+            total += area
+            regions.append((comp, x0, y0, thick))
+        if regions:
+            # Primero los fondos grandes; al final bordes/franjas (quedan encima)
+            plan.append(((fill_area / total) <= 0.5, -total, rgb, regions))
+    plan.sort(key=lambda t: (t[0], t[1]))
+
+    palette_colors = [rgb for _, _, rgb, _ in plan]
     n = len(palette_colors)
     pattern = pyembroidery.EmbPattern()
-    pattern["name"] = "Costuras Loreto"
-
-    # Pre-registrar todos los hilos antes de generar puntadas
+    pattern.metadata("name", "Costuras Loreto")
     for ci, (r, g, b) in enumerate(palette_colors):
         thread = pyembroidery.EmbThread()
         thread.color = (r << 16) | (g << 8) | b
         thread.name = f"Hilo {ci + 1}"
         pattern.add_thread(thread)
 
-    sc = 0;  tc = 0
-    cs: List[int]   = [0] * n
-    tm: List[float] = [0.0] * n
-    ct: List[int]   = [0] * n
-    last_pos: Optional[Tuple[int, int]] = None
+    st = _Stitcher(pattern, n)
+    kinds = set()
+    for ci, (_, _, _, regions) in enumerate(plan):
+        st.new_color(ci)
+        pending = list(regions)
+        while pending:
+            k = 0
+            if st.pos is not None:
+                hx = st.pos[0] * RES_PX_PER_MM / 10
+                hy = st.pos[1] * RES_PX_PER_MM / 10
+                def _d(reg) -> float:
+                    c, ox, oy, _ = reg
+                    dx = max(ox - hx, 0, hx - (ox + c.shape[1]))
+                    dy = max(oy - hy, 0, hy - (oy + c.shape[0]))
+                    return dx * dx + dy * dy
+                k = min(range(len(pending)), key=lambda i: _d(pending[i]))
+            comp, st.ox, st.oy, thick = pending.pop(k)
+            kinds.add(_emit_region(st, comp, thick, spacing_px))
 
-    for ci, color in enumerate(palette_colors):
-        if ci > 0:
-            pattern.trim()           # cortar hilo limpiamente
-            pattern.color_change()   # señalar cambio a la máquina
-
-        if color_groups is not None:
-            # ================================================================
-            # Pipeline vtracer: cada color tiene polígonos en PES units,
-            # ya ordenados en trayectoria continua.
-            # ================================================================
-            for poly_pts in color_groups[ci]["paths"]:
-                if _polygon_is_thin(poly_pts):
-                    # Outline/contorno → recorrer el perímetro directamente
-                    sampled = _sample_polygon(poly_pts, _STITCH_PES)
-                    last_pos, sc, tc = _emit_contour(
-                        pattern, sampled, ci, last_pos, sc, tc, cs, tm, ct
-                    )
-                else:
-                    # Área sólida → rasterizar el polígono y rellenar
-                    mask = _polygon_to_mask(poly_pts, img_w_px, img_h_px)
-                    if mask.any():
-                        if _is_circular_shape(mask):
-                            last_pos, sc, tc = _emit_concentric_fill(
-                                pattern, mask, row_stride, stitch_stride,
-                                ci, last_pos, sc, tc, cs, tm, ct
-                            )
-                        else:
-                            last_pos, sc, tc = _emit_fill(
-                                pattern, mask, row_stride, stitch_stride,
-                                ci, last_pos, sc, tc, cs, tm, ct
-                            )
-        else:
-            # ================================================================
-            # Pipeline raster: máscara de color desde índice de paleta.
-            # ================================================================
-            palette_index = colors[ci][0]
-            mask = (color_idx == palette_index) & opaque
-            if _region_is_thin_outline(mask):
-                pts_px = _get_contour_points(mask, stitch_stride)
-                pts_pes = [(_px_to_pes(x), _px_to_pes(y)) for x, y in pts_px]
-                last_pos, sc, tc = _emit_contour(
-                    pattern, pts_pes, ci, last_pos, sc, tc, cs, tm, ct
-                )
-            else:
-                if _is_circular_shape(mask):
-                    last_pos, sc, tc = _emit_concentric_fill(
-                        pattern, mask, row_stride, stitch_stride,
-                        ci, last_pos, sc, tc, cs, tm, ct
-                    )
-                else:
-                    last_pos, sc, tc = _emit_fill(
-                        pattern, mask, row_stride, stitch_stride,
-                        ci, last_pos, sc, tc, cs, tm, ct
-                    )
-
-    if sc == 0:
+    if st.sc == 0:
         raise ValueError(
             "No se pudieron generar puntadas. Prueba con un dibujo de formas más grandes."
         )
-
-    pattern.end()   # comando END obligatorio para PES válido
+    st._tie_off()
+    pattern.trim()
+    pattern.end()
 
     output = io.BytesIO()
     pyembroidery.write_pes(pattern, output, {"version": pes_version, "pes version": pes_version})
 
-    # Renderizar preview de puntadas reales antes de que el patrón quede en memoria
     stitch_preview_png = _generate_stitch_preview_png(pattern, palette_colors)
-    animation_data     = _extract_animation_data(pattern, palette_colors)
+    animation_data = _extract_animation_data(pattern, palette_colors)
 
-    preview_img = Image.fromarray(preview_rgb, mode="RGB")
     prev_buf = io.BytesIO()
-    preview_img.save(prev_buf, format="PNG")
+    Image.fromarray(preview_rgb, mode="RGB").save(prev_buf, format="PNG")
+
+    names = {"tatami": "tatami", "contorno": "relleno que sigue el contorno",
+             "corrida": "puntada corrida"}
+    stitch_type = "Relleno por zonas · " + " + ".join(
+        names[k] for k in ("tatami", "contorno", "corrida") if k in kinds
+    )
 
     return {
         "file_bytes":         output.getvalue(),
-        "stitch_count":       sc,
-        "trim_count":         tc,
+        "stitch_count":       st.sc,
+        "trim_count":         st.tc,
         "stitch_type":        stitch_type,
         "row_spacing_mm":     row_spacing_mm,
         "stitch_preview_png": stitch_preview_png,
         "thread_steps": [
             {
-                "step":              i + 1,
-                "color":             "#{:02X}{:02X}{:02X}".format(*palette_colors[i]),
-                "stitch_count":      cs[i],
-                "thread_length_mm":  round(tm[i], 1),
-                "trim_count":        ct[i],
+                "step":             i + 1,
+                "color":            "#{:02X}{:02X}{:02X}".format(*palette_colors[i]),
+                "stitch_count":     st.cs[i],
+                "thread_length_mm": round(st.tm[i], 1),
+                "trim_count":       st.ct[i],
             }
             for i in range(n)
         ],
         "colors":         ["#{:02X}{:02X}{:02X}".format(*c) for c in palette_colors],
-        "width_mm":       actual_width_mm,
+        "width_mm":       design_width_mm,
         "height_mm":      actual_height_mm,
         "pes_version":    pes_version,
         "preview_png":    prev_buf.getvalue(),

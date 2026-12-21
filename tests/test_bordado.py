@@ -46,7 +46,7 @@ class PesDigitizerTests(unittest.TestCase):
             result["stitch_count"],
             pattern.count_stitch_commands(pyembroidery.STITCH),
         )
-        self.assertEqual(result["stitch_type"], "Relleno raster por filas")
+        self.assertTrue(result["stitch_type"].startswith("Relleno por zonas"))
         self.assertEqual(result["row_spacing_mm"], 0.5)
         self.assertEqual(len(result["thread_steps"]), len(pattern.threadlist))
         self.assertEqual(
