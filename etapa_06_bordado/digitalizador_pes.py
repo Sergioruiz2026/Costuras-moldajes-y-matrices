@@ -542,6 +542,190 @@ def _emit_fill(
 
 
 # ---------------------------------------------------------------------------
+# Detección de formas circulares/elípticas
+# ---------------------------------------------------------------------------
+
+def _is_circular_shape(mask: np.ndarray) -> bool:
+    """True si la máscara es aproximadamente un círculo o elipse."""
+    rows, cols = np.where(mask)
+    if not len(rows):
+        return False
+    bbox_h = int(rows.max()) - int(rows.min()) + 1
+    bbox_w = int(cols.max()) - int(cols.min()) + 1
+    # Relación de aspecto (1 = cuadrado, bueno para círculos)
+    aspect = min(bbox_h, bbox_w) / max(1.0, max(bbox_h, bbox_w))
+    if aspect < 0.70:
+        return False  # demasiado alargado para ser un círculo
+    # Un círculo ocupa π/4 ≈ 0.785 de su bounding-box
+    fill = float(mask.sum()) / max(1, bbox_h * bbox_w)
+    return 0.55 <= fill <= 0.95
+
+
+# ---------------------------------------------------------------------------
+# Relleno concéntrico para círculos y elipses
+# ---------------------------------------------------------------------------
+
+def _emit_concentric_fill(
+    pattern: Any,
+    mask: np.ndarray,
+    row_stride: int,
+    stitch_stride: int,
+    ci: int,
+    last_pos: Optional[Tuple[int, int]],
+    sc: int, tc: int,
+    cs: List[int], tm: List[float], ct: List[int],
+) -> Tuple[Optional[Tuple[int, int]], int, int]:
+    """
+    Rellena formas circulares/elípticas con puntadas concéntricas.
+    Genera anillos desde el borde exterior hacia el centro, alternando
+    el sentido (horario / antihorario) para mínimos saltos de hilo.
+    """
+    rows, cols = np.where(mask)
+    if not len(rows):
+        return last_pos, sc, tc
+
+    cy = (float(rows.min()) + float(rows.max())) / 2.0
+    cx = (float(cols.min()) + float(cols.max())) / 2.0
+    max_r = float(np.sqrt(((rows.astype(float) - cy) ** 2 +
+                           (cols.astype(float) - cx) ** 2)).max())
+
+    r = max_r
+    ring_idx = 0
+
+    while r >= 0:
+        if r < 0.5:
+            # Punto central
+            ipx, ipy = round(cx), round(cy)
+            if 0 <= ipy < mask.shape[0] and 0 <= ipx < mask.shape[1] and mask[ipy, ipx]:
+                tgt = (_px_to_pes(ipx), _px_to_pes(ipy))
+                if last_pos is not None:
+                    dx, dy = tgt[0] - last_pos[0], tgt[1] - last_pos[1]
+                    if dx * dx + dy * dy > _JUMP_THRESH_SQ:
+                        pattern.trim(); tc += 1; ct[ci] += 1
+                pattern.add_stitch_absolute(pyembroidery.JUMP, *tgt)
+                pattern.add_stitch_absolute(pyembroidery.STITCH, *tgt)
+                sc += 1; cs[ci] += 1
+                if last_pos:
+                    tm[ci] += math.hypot(tgt[0] - last_pos[0], tgt[1] - last_pos[1]) / 10
+                last_pos = tgt
+                if sc > MAX_STITCHES:
+                    raise ValueError("El diseño genera demasiadas puntadas. Reduce el tamaño.")
+            break
+
+        circ_px = 2.0 * math.pi * r
+        n_pts = max(4, round(circ_px / max(1, stitch_stride)))
+        # Alternar sentido del recorrido (antihorario / horario)
+        start_angle = 0.0 if ring_idx % 2 == 0 else math.pi
+        direction = 1 if ring_idx % 2 == 0 else -1
+
+        pts_px = []
+        for i in range(n_pts):
+            angle = start_angle + direction * 2.0 * math.pi * i / n_pts
+            px = cx + r * math.cos(angle)
+            py = cy + r * math.sin(angle)
+            ipx, ipy = round(px), round(py)
+            if 0 <= ipy < mask.shape[0] and 0 <= ipx < mask.shape[1] and mask[ipy, ipx]:
+                pts_px.append((ipx, ipy))
+
+        if pts_px:
+            pts_px.append(pts_px[0])  # cerrar el anillo
+            pts_pes = [(_px_to_pes(x), _px_to_pes(y)) for x, y in pts_px]
+            last_pos, sc, tc = _emit_contour(
+                pattern, pts_pes, ci, last_pos, sc, tc, cs, tm, ct
+            )
+
+        r -= row_stride
+        ring_idx += 1
+
+    return last_pos, sc, tc
+
+
+# ---------------------------------------------------------------------------
+# Renderizado visual de puntadas reales
+# ---------------------------------------------------------------------------
+
+def _generate_stitch_preview_png(
+    pattern: Any,
+    palette_colors: List[Tuple[int, int, int]],
+    max_px: int = 900,
+) -> Optional[bytes]:
+    """Dibuja las puntadas reales del patrón sobre fondo blanco y retorna PNG.
+
+    Cada par de puntos STITCH consecutivos genera una línea coloreada, igual
+    a como los verá la máquina. Los saltos (JUMP) no se dibujan para que solo
+    se vean los hilos bordados, no los recorridos de posicionamiento.
+    """
+    if pyembroidery is None or not getattr(pattern, "stitches", None):
+        return None
+
+    # Límites del área de puntadas
+    xs = [int(s[0]) for s in pattern.stitches]
+    ys = [int(s[1]) for s in pattern.stitches]
+    if not xs:
+        return None
+
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    range_x = max(1, max_x - min_x)
+    range_y = max(1, max_y - min_y)
+
+    if range_x >= range_y:
+        pw = max_px
+        ph = max(80, round(max_px * range_y / range_x))
+    else:
+        ph = max_px
+        pw = max(80, round(max_px * range_x / range_y))
+
+    margin = 16
+    dw = max(1, pw - 2 * margin)
+    dh = max(1, ph - 2 * margin)
+
+    def tx(v: float) -> int:
+        return margin + round((v - min_x) / range_x * dw)
+
+    def ty(v: float) -> int:
+        return margin + round((v - min_y) / range_y * dh)
+
+    img = Image.new("RGB", (pw, ph), (250, 250, 250))
+    draw_ctx = ImageDraw.Draw(img)
+
+    color_idx = 0
+    current_seg: List[Tuple[int, int]] = []
+
+    def _flush() -> None:
+        if len(current_seg) >= 2:
+            ci = min(color_idx, len(palette_colors) - 1)
+            r, g, b = palette_colors[ci]
+            draw_ctx.line(current_seg, fill=(r, g, b), width=2)
+
+    for s in pattern.stitches:
+        x, y, cmd = int(s[0]), int(s[1]), int(s[2])
+        if cmd == pyembroidery.STITCH:
+            current_seg.append((tx(x), ty(y)))
+        elif cmd == pyembroidery.JUMP:
+            # Fin del segmento anterior; el JUMP es el nuevo punto de arranque
+            _flush()
+            current_seg = [(tx(x), ty(y))]
+        elif cmd == pyembroidery.COLOR_CHANGE:
+            _flush()
+            color_idx = min(color_idx + 1, len(palette_colors) - 1)
+            current_seg = []
+        elif cmd == pyembroidery.END:
+            _flush()
+            break
+        else:
+            # TRIM u otro comando → rompe la cadena
+            _flush()
+            current_seg = []
+
+    _flush()
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
 # Función principal
 # ---------------------------------------------------------------------------
 
@@ -660,10 +844,16 @@ def digitize_image_to_pes(
                     # Área sólida → rasterizar el polígono y rellenar
                     mask = _polygon_to_mask(poly_pts, img_w_px, img_h_px)
                     if mask.any():
-                        last_pos, sc, tc = _emit_fill(
-                            pattern, mask, row_stride, stitch_stride,
-                            ci, last_pos, sc, tc, cs, tm, ct
-                        )
+                        if _is_circular_shape(mask):
+                            last_pos, sc, tc = _emit_concentric_fill(
+                                pattern, mask, row_stride, stitch_stride,
+                                ci, last_pos, sc, tc, cs, tm, ct
+                            )
+                        else:
+                            last_pos, sc, tc = _emit_fill(
+                                pattern, mask, row_stride, stitch_stride,
+                                ci, last_pos, sc, tc, cs, tm, ct
+                            )
         else:
             # ================================================================
             # Pipeline raster: máscara de color desde índice de paleta.
@@ -677,10 +867,16 @@ def digitize_image_to_pes(
                     pattern, pts_pes, ci, last_pos, sc, tc, cs, tm, ct
                 )
             else:
-                last_pos, sc, tc = _emit_fill(
-                    pattern, mask, row_stride, stitch_stride,
-                    ci, last_pos, sc, tc, cs, tm, ct
-                )
+                if _is_circular_shape(mask):
+                    last_pos, sc, tc = _emit_concentric_fill(
+                        pattern, mask, row_stride, stitch_stride,
+                        ci, last_pos, sc, tc, cs, tm, ct
+                    )
+                else:
+                    last_pos, sc, tc = _emit_fill(
+                        pattern, mask, row_stride, stitch_stride,
+                        ci, last_pos, sc, tc, cs, tm, ct
+                    )
 
     if sc == 0:
         raise ValueError(
@@ -692,6 +888,9 @@ def digitize_image_to_pes(
     output = io.BytesIO()
     pyembroidery.write_pes(pattern, output, {"version": pes_version, "pes version": pes_version})
 
+    # Renderizar preview de puntadas reales antes de que el patrón quede en memoria
+    stitch_preview_png = _generate_stitch_preview_png(pattern, palette_colors)
+
     preview_img = Image.fromarray(preview_rgb, mode="RGB")
     prev_buf = io.BytesIO()
     preview_img.save(prev_buf, format="PNG")
@@ -702,6 +901,7 @@ def digitize_image_to_pes(
         "trim_count":         tc,
         "stitch_type":        stitch_type,
         "row_spacing_mm":     row_spacing_mm,
+        "stitch_preview_png": stitch_preview_png,
         "thread_steps": [
             {
                 "step":              i + 1,

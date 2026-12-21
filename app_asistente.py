@@ -657,6 +657,78 @@ input::placeholder, textarea::placeholder {{ color: var(--muted) !important; opa
 [data-testid="stProgressBar"] > div > div {{ background: var(--primary) !important; }}
 
 /* ═══════════════════════════════════════════════════════════════
+   EMBROIDERY WORKFLOW STEPS
+═══════════════════════════════════════════════════════════════ */
+.emb-wf-wrap {{
+  display: flex; gap: .75rem; margin: .75rem 0 1.5rem; flex-wrap: wrap;
+}}
+.emb-wf-card {{
+  flex: 1; min-width: 120px;
+  padding: 1rem .85rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  text-align: center;
+  transition: box-shadow var(--transition), border-color var(--transition);
+}}
+.emb-wf-card:hover {{
+  border-color: var(--brd2);
+  box-shadow: var(--shadow-md);
+}}
+.emb-wf-num {{
+  width: 2.1rem; height: 2.1rem; border-radius: 50%;
+  background: var(--primary); color: #fff;
+  font-weight: 800; font-size: .9rem;
+  display: flex; align-items: center; justify-content: center;
+  margin: 0 auto .6rem;
+}}
+.emb-wf-title {{
+  font-weight: 700; font-size: .86rem; color: var(--text) !important; margin-bottom: .3rem;
+}}
+.emb-wf-desc {{
+  font-size: .75rem; color: var(--muted) !important; line-height: 1.4;
+}}
+
+/* ═══════════════════════════════════════════════════════════════
+   OPERATOR STEP CARDS
+═══════════════════════════════════════════════════════════════ */
+.op-step {{
+  display: flex; align-items: flex-start; gap: .9rem;
+  padding: .9rem 1.1rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  margin-bottom: .5rem;
+}}
+.op-step.highlight {{ border-left: 3px solid var(--primary); }}
+.op-num {{
+  width: 2.1rem; height: 2.1rem; border-radius: 50%;
+  background: var(--pri-pale); border: 2px solid var(--primary);
+  color: var(--primary);
+  font-weight: 800; font-size: .85rem;
+  display: flex; align-items: center; justify-content: center;
+  flex-shrink: 0; margin-top: .05rem;
+}}
+.op-num.done {{
+  background: var(--primary); color: #fff; border-color: var(--primary);
+}}
+.op-body {{ flex: 1; min-width: 0; }}
+.op-title {{
+  font-weight: 700; font-size: .9rem;
+  color: var(--text) !important; margin: 0 0 .2rem;
+}}
+.op-action {{ font-size: .85rem; color: var(--text) !important; margin: 0 0 .4rem; line-height: 1.5; }}
+.op-stats {{
+  display: flex; flex-wrap: wrap; gap: .35rem .9rem;
+  font-size: .78rem; color: var(--muted) !important;
+}}
+.op-badge {{
+  background: var(--pri-pale); color: var(--primary) !important;
+  border-radius: 999px; padding: .1rem .6rem;
+  font-weight: 700; font-size: .75rem; display: inline-block;
+}}
+
+/* ═══════════════════════════════════════════════════════════════
    RADIO / CHECKBOX / TOGGLE
 ═══════════════════════════════════════════════════════════════ */
 [data-testid="stRadio"] *,
@@ -1294,6 +1366,119 @@ def _result_step() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Bordado a Máquina — plan de gestión
+# ---------------------------------------------------------------------------
+
+def _render_embroidery_plan(result: Dict[str, Any], hoop_label: str) -> None:
+    """Muestra el plan de operación completo del bordado para el operador."""
+    thread_steps = result["thread_steps"]
+    n_colors = len(thread_steps)
+    total_stitches = result["stitch_count"]
+
+    machine_speed = 500  # puntadas/min típico en relleno
+    stitch_min = total_stitches / machine_speed
+    setup_min = max(0, n_colors - 1) * 1.5   # 1.5 min por cambio de hilo
+    total_min = stitch_min + setup_min
+    total_thread_m = sum(ts["thread_length_mm"] for ts in thread_steps) / 1000
+
+    with st.expander("🗂️ Plan de gestión del bordado", expanded=True):
+        # --- Resumen general ---
+        st.markdown('<p class="section-title">Resumen</p>', unsafe_allow_html=True)
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Tiempo estimado", f"{total_min:.0f} min")
+        c2.metric("Cambios de hilo", n_colors - 1)
+        c3.metric("Puntadas totales", f"{total_stitches:,}".replace(",", "."))
+        c4.metric("Hilo total", f"{total_thread_m:.1f} m")
+
+        # --- Preparación ---
+        st.markdown('<p class="section-title" style="margin-top:1.5rem">Preparación de la máquina</p>', unsafe_allow_html=True)
+        setup_items = [
+            ("1", "Enarca la tela en el bastidor",
+             f"Usa el bastidor <strong>{hoop_label}</strong>. La tela debe quedar tensa y completamente plana, sin arrugas."),
+            ("2", "Coloca el estabilizador",
+             "Fija una entretela cortada (tear-away o cut-away) debajo de la tela para evitar deformaciones durante el bordado."),
+            ("3", "Fija el bastidor a la máquina",
+             "Encaja el bastidor en el soporte de la bordadora hasta escuchar el clic de ajuste."),
+            ("4", "Carga el diseño",
+             "Copia el archivo <strong>.pes</strong> al pendrive USB y selecciónalo en la pantalla de la bordadora."),
+        ]
+        setup_html = ""
+        for num, title, detail in setup_items:
+            setup_html += (
+                f'<div class="op-step">'
+                f'<div class="op-num">{num}</div>'
+                f'<div class="op-body">'
+                f'<p class="op-title">{title}</p>'
+                f'<p class="op-action">{detail}</p>'
+                f'</div></div>'
+            )
+        st.markdown(setup_html, unsafe_allow_html=True)
+
+        # --- Secuencia de hilos ---
+        st.markdown('<p class="section-title" style="margin-top:1.5rem">Secuencia de hilos</p>', unsafe_allow_html=True)
+        steps_html = ""
+        for i, ts in enumerate(thread_steps):
+            step_min = ts["stitch_count"] / machine_speed
+            thread_m = ts["thread_length_mm"] / 1000
+            is_first = i == 0
+            is_last = i == n_colors - 1
+
+            if is_first:
+                action = f"Enhebra el hilo <strong>{ts['color']}</strong> y pulsa <em>Inicio</em> en la máquina."
+            elif is_last:
+                action = (
+                    f"Corta el hilo anterior y enhebra <strong>{ts['color']}</strong>. "
+                    "Este es el último color: al terminar, la máquina se detendrá sola."
+                )
+            else:
+                action = f"Corta el hilo anterior. Enhebra <strong>{ts['color']}</strong> y continúa."
+
+            badge = f'<span class="op-badge">Hilo {ts["step"]} de {n_colors}</span>'
+            trim_txt = f"✂ {ts['trim_count']} cortes" if ts["trim_count"] > 0 else "sin cortes intermedios"
+            steps_html += (
+                f'<div class="op-step">'
+                f'<div class="thread-swatch" style="background:{ts["color"]};'
+                f'width:36px;height:36px;flex-shrink:0;"></div>'
+                f'<div class="op-body">'
+                f'<p class="op-title">{badge}&nbsp; {ts["color"]}</p>'
+                f'<p class="op-action">{action}</p>'
+                f'<div class="op-stats">'
+                f'<span>⏱ ~{step_min:.1f} min</span>'
+                f'<span>🧵 {thread_m:.2f} m de hilo</span>'
+                f'<span>📌 {ts["stitch_count"]:,} puntadas</span>'
+                f'<span>{trim_txt}</span>'
+                f'</div>'
+                f'</div></div>'
+            )
+        # Paso final
+        steps_html += (
+            '<div class="op-step highlight">'
+            '<div class="op-num done">✓</div>'
+            '<div class="op-body">'
+            '<p class="op-title">Finalizar</p>'
+            '<p class="op-action">Retira el bastidor, recorta los hilos sueltos en el reverso y '
+            'despega la entretela con cuidado.</p>'
+            '</div></div>'
+        )
+        st.markdown(steps_html, unsafe_allow_html=True)
+
+        # --- Consejos ---
+        st.markdown('<p class="section-title" style="margin-top:1.5rem">Consejos de operación</p>', unsafe_allow_html=True)
+        tips = [
+            "Ajusta la tensión del hilo según el grosor de la tela antes de comenzar (haz una prueba en tela de descarte).",
+            "Si la máquina muestra «hilo roto», reduce la velocidad un 20 % o revisa que la bobina esté bien cargada.",
+            f"El tiempo de {total_min:.0f} min asume {machine_speed} puntadas/min. Máquinas más lentas o diseños complejos pueden demorar más.",
+            "Guarda el archivo .pes junto a una foto del plan de hilos para reutilizarlo sin tener que redigitalizar.",
+            f"El bastidor {hoop_label} deja un margen de seguridad de 5 mm en cada lado; no excedas el área útil.",
+        ]
+        tips_html = "".join(
+            f'<li style="font-size:.86rem;color:var(--text);margin-bottom:.45rem;line-height:1.5">{t}</li>'
+            for t in tips
+        )
+        st.markdown(f'<ul style="padding-left:1.3rem;margin:0 0 .5rem">{tips_html}</ul>', unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------------------
 # Bordado a Máquina
 # ---------------------------------------------------------------------------
 
@@ -1303,6 +1488,28 @@ def _embroidery_step() -> None:
         "Digitaliza imágenes simples en rellenos de puntada para bordadoras Brother. "
         "PES 6 conserva colores RGB; PES 1 usa la paleta Brother tradicional.",
         icon="ℹ️",
+    )
+
+    # --- Flujo de trabajo (siempre visible) ---
+    wf_steps = [
+        ("1", "Subir imagen", "PNG/JPG limpio con formas bien definidas y fondo uniforme"),
+        ("2", "Configurar", "Bastidor, cantidad de colores y separación de puntadas"),
+        ("3", "Digitalizar", "El motor genera rellenos y contornos automáticamente"),
+        ("4", "Revisar plan", "Secuencia de hilos, tiempo estimado y consumo"),
+        ("5", "Exportar", "Descarga el .pes y cópialo al pendrive USB de tu bordadora"),
+    ]
+    cards_html = "".join(
+        f'<div class="emb-wf-card">'
+        f'<div class="emb-wf-num">{num}</div>'
+        f'<div class="emb-wf-title">{title}</div>'
+        f'<div class="emb-wf-desc">{desc}</div>'
+        f'</div>'
+        for num, title, desc in wf_steps
+    )
+    st.markdown(
+        f'<p class="section-title">Flujo de trabajo</p>'
+        f'<div class="emb-wf-wrap">{cards_html}</div>',
+        unsafe_allow_html=True,
     )
 
     uploaded = st.file_uploader(
@@ -1376,7 +1583,15 @@ def _embroidery_step() -> None:
     col_prev, col_info = st.columns([2, 3], gap="large")
 
     with col_prev:
-        st.image(result["preview_png"], caption="Vista de colores simplificada", use_container_width=True)
+        if result.get("stitch_preview_png"):
+            tab_col, tab_st = st.tabs(["🎨 Colores", "🧵 Puntadas reales"])
+            with tab_col:
+                st.image(result["preview_png"], caption="Colores simplificados del diseño", use_container_width=True)
+            with tab_st:
+                st.image(result["stitch_preview_png"], caption="Simulación de puntadas reales", use_container_width=True)
+                st.caption("Cada línea es una puntada individual, igual a como las bordará la máquina.")
+        else:
+            st.image(result["preview_png"], caption="Vista de colores simplificada", use_container_width=True)
 
     with col_info:
         m1, m2, m3 = st.columns(3)
@@ -1431,6 +1646,9 @@ def _embroidery_step() -> None:
         "Confirma que tu modelo Brother acepte PES antes de usar el archivo en la máquina.",
         icon="⚠️",
     )
+
+    # --- Plan de gestión del bordado ---
+    _render_embroidery_plan(result, hoop_label)
 
 
 # ---------------------------------------------------------------------------
