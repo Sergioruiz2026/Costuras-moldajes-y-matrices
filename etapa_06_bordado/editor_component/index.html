@@ -1,0 +1,636 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Editor de bordado</title>
+<style>
+  :root {
+    --bg: #F4F1EC; --panel: #FFFFFF; --ink: #2B2420; --muted: #7A6E66; --line: #E2DCD4;
+    --accent: #8C1D2C; --accent-soft: #F6E7E9; --canvas: #5A5D63;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: transparent; font-family: system-ui, "Segoe UI", sans-serif; color: var(--ink); }
+  .app { background: var(--bg); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px 10px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  .group { display: flex; gap: 4px; align-items: center; padding-right: 8px; margin-right: 2px; border-right: 1px solid var(--line); }
+  .group:last-child { border-right: none; }
+  .group-label { font-size: 11px; color: var(--muted); margin-right: 2px; text-transform: uppercase; letter-spacing: .04em; }
+  button.tb { border: 1px solid var(--line); background: #fff; color: var(--ink); border-radius: 8px; padding: 6px 9px; font-size: 13px; cursor: pointer; display: inline-flex; gap: 5px; align-items: center; min-height: 32px; }
+  button.tb:hover { border-color: #C9BFB4; background: #FBF9F6; }
+  button.tb.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.tb:disabled { opacity: .4; cursor: default; }
+  .zoomv { font-size: 12px; min-width: 42px; text-align: center; color: var(--muted); }
+  .main { display: flex; min-height: 540px; }
+  .stage { position: relative; flex: 1; min-width: 0; background: var(--canvas); }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: default; }
+  .hint { position: absolute; right: 10px; bottom: 8px; font-size: 11px; color: #E8E4DF; background: rgba(0,0,0,.35); padding: 3px 8px; border-radius: 6px; pointer-events: none; }
+  .side { width: 290px; flex: none; background: var(--panel); border-left: 1px solid var(--line); overflow-y: auto; max-height: 640px; }
+  .sec { padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  .sec h4 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  .row { display: flex; gap: 8px; align-items: center; margin-bottom: 7px; }
+  .row label { font-size: 12px; color: var(--muted); width: 74px; flex: none; }
+  .row input[type=number], .row input[type=text], .row select, textarea { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 7px; padding: 5px 7px; font-size: 13px; font-family: inherit; background: #fff; }
+  textarea { width: 100%; resize: vertical; min-height: 54px; }
+  .row input[type=range] { flex: 1; accent-color: var(--accent); }
+  .val { font-size: 12px; width: 52px; text-align: right; color: var(--ink); }
+  .stitch-btns { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin-bottom: 8px; }
+  .stitch-btns button { border: 1px solid var(--line); background: #fff; border-radius: 8px; padding: 6px 2px 5px; font-size: 11px; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 3px; color: var(--ink); }
+  .stitch-btns button.on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .stitch-btns svg { width: 30px; height: 18px; }
+  .seq { list-style: none; margin: 0; padding: 0; }
+  .seq li { display: flex; align-items: center; gap: 6px; padding: 5px 6px; border-radius: 8px; cursor: pointer; font-size: 12px; }
+  .seq li:hover { background: #F7F4F0; }
+  .seq li.sel { background: var(--accent-soft); outline: 1px solid #E4C5CA; }
+  .seq .num { width: 16px; color: var(--muted); font-size: 11px; text-align: right; }
+  .sw { width: 18px; height: 18px; border-radius: 50%; border: 2px solid rgba(0,0,0,.12); flex: none; }
+  .seq .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .seq .st { color: var(--muted); font-size: 11px; }
+  .seq .eye, .seq .mv { border: none; background: none; cursor: pointer; padding: 0 2px; font-size: 13px; color: var(--muted); }
+  .seq li.hidden .nm { text-decoration: line-through; color: var(--muted); }
+  .palette { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px 10px; background: var(--panel); border-top: 1px solid var(--line); }
+  .palette .sw { width: 24px; height: 24px; cursor: pointer; transition: transform .1s; }
+  .palette .sw:hover { transform: scale(1.18); }
+  .palette .sw.cur { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .palette .lbl { font-size: 11px; color: var(--muted); margin-right: 4px; text-transform: uppercase; letter-spacing: .04em; }
+  .palette input[type=color] { width: 30px; height: 26px; border: 1px solid var(--line); border-radius: 6px; padding: 1px; background: #fff; cursor: pointer; }
+  .empty { font-size: 12px; color: var(--muted); }
+  .primary { width: 100%; border: none; background: var(--accent); color: #fff; border-radius: 8px; padding: 8px; font-weight: 600; font-size: 13px; cursor: pointer; margin-top: 4px; }
+  .note { font-size: 11px; color: var(--muted); margin: 2px 0 6px; }
+  @media (max-width: 760px) {
+    .main { flex-direction: column; }
+    .side { width: 100%; max-height: none; border-left: none; border-top: 1px solid var(--line); }
+    .stage { height: 420px; flex: none; }
+  }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <div class="toolbar">
+    <div class="group">
+      <button class="tb" id="bAddText" title="Agregar texto o lista de nombres">🔤 Texto</button>
+      <button class="tb" id="bDup" title="Duplicar el objeto seleccionado">⧉ Duplicar</button>
+      <button class="tb" id="bDel" title="Eliminar el objeto seleccionado (Supr)">🗑 Eliminar</button>
+    </div>
+    <div class="group">
+      <span class="group-label">Orden</span>
+      <button class="tb" id="bUp" title="Bordar antes">▲</button>
+      <button class="tb" id="bDown" title="Bordar después">▼</button>
+    </div>
+    <div class="group">
+      <span class="group-label">Alinear</span>
+      <button class="tb" id="bCenterH" title="Centrar horizontalmente en el bastidor">⇔</button>
+      <button class="tb" id="bCenterV" title="Centrar verticalmente en el bastidor">⇕</button>
+    </div>
+    <div class="group">
+      <button class="tb" id="bZoomOut" title="Alejar">−</button>
+      <span class="zoomv" id="zoomv">100%</span>
+      <button class="tb" id="bZoomIn" title="Acercar">+</button>
+      <button class="tb" id="bFit" title="Ver todo el bastidor">⤢</button>
+    </div>
+    <div class="group">
+      <button class="tb on" id="bStitchView" title="Mostrar textura de puntadas">🧵 Puntadas</button>
+    </div>
+  </div>
+  <div class="main">
+    <div class="stage" id="stage">
+      <canvas id="cv"></canvas>
+      <div class="hint" id="hint">Toca un objeto para editarlo · arrastra para moverlo · esquinas: tamaño · círculo: girar</div>
+    </div>
+    <div class="side" id="side"></div>
+  </div>
+  <div class="palette" id="palette"></div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  // ------------------------------------------------------------------ Streamlit
+  function send(type, data) {
+    window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data || {}), "*");
+  }
+  function setHeight() { send("streamlit:setFrameHeight", { height: document.getElementById("app").offsetHeight + 4 }); }
+
+  let D = null;            // payload
+  let objs = [];           // objetos (con anillos)
+  let selected = null;
+  let seq = 0;
+  let version = null;
+  let showStitch = true;
+  let addingText = false;
+  const view = { z: 4, x: 20, y: 20 };   // px por mm, desplazamiento
+  let fitted = false;
+
+  function commit(action) {
+    seq += 1;
+    const objects = objs.map(o => {
+      const c = { id: o.id, name: o.name, color: o.color, stitch: o.stitch, density: o.density, angle: o.angle,
+                  x: o.x, y: o.y, scale: o.scale, rot: o.rot, visible: o.visible };
+      if (o.kind === "texto") { c.text = o.text; c.font = o.font; c.size = o.size; c.align = o.align; }
+      return c;
+    });
+    send("streamlit:setComponentValue", {
+      value: { seq: seq, version: version, objects: objects, order: objs.map(o => o.id),
+               selected: selected, action: action || null },
+      dataType: "json",
+    });
+  }
+
+  window.addEventListener("message", function (ev) {
+    const m = ev.data;
+    if (!m || m.type !== "streamlit:render") return;
+    const args = m.args || {};
+    D = args.payload;
+    const newVersion = args.version;
+    if (typeof args.seq === "number" && args.seq > seq) seq = args.seq;
+    if (newVersion !== version) { fitted = false; selected = null; }
+    version = newVersion;
+    objs = JSON.parse(JSON.stringify(D.objects || []));
+    if (args.selected && objs.some(o => o.id === args.selected)) selected = args.selected;
+    if (selected && !objs.some(o => o.id === selected)) selected = null;
+    if (args.select_last && objs.length) selected = objs[objs.length - 1].id;
+    buildPalette();
+    renderSide();
+    resize();
+    setHeight();
+  });
+
+  // ------------------------------------------------------------------ Canvas
+  const cv = document.getElementById("cv");
+  const ctx = cv.getContext("2d");
+  const stage = document.getElementById("stage");
+  let dpr = window.devicePixelRatio || 1;
+
+  function resize() {
+    if (!D) return;
+    const w = stage.clientWidth, h = Math.max(420, Math.min(640, Math.round(w * 0.82)));
+    stage.style.height = h + "px";
+    dpr = window.devicePixelRatio || 1;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    if (!fitted) fit();
+    draw();
+  }
+  window.addEventListener("resize", () => { resize(); setHeight(); });
+
+  function fit() {
+    const w = stage.clientWidth, h = stage.clientHeight;
+    const pad = 34;
+    view.z = Math.min((w - pad * 2) / D.hoop.w, (h - pad * 2) / D.hoop.h);
+    view.x = (w - D.hoop.w * view.z) / 2;
+    view.y = (h - D.hoop.h * view.z) / 2;
+    fitted = true;
+    updateZoomLabel();
+  }
+  function updateZoomLabel() {
+    const base = Math.min((stage.clientWidth - 68) / D.hoop.w, (stage.clientHeight - 68) / D.hoop.h);
+    document.getElementById("zoomv").textContent = Math.round(view.z / base * 100) + "%";
+  }
+  const toScr = (x, y) => [view.x + x * view.z, view.y + y * view.z];
+  const toMm = (sx, sy) => [(sx - view.x) / view.z, (sy - view.y) / view.z];
+
+  function tf(o, p) {
+    const s = o.scale, th = o.rot * Math.PI / 180, c = Math.cos(th), sn = Math.sin(th);
+    const x = p[0] * s, y = p[1] * s;
+    return [o.x + x * c - y * sn, o.y + x * sn + y * c];
+  }
+  function objPath(o) {
+    const path = new Path2D();
+    for (const ring of o.rings) {
+      ring.forEach((p, i) => {
+        const q = tf(o, p), s = toScr(q[0], q[1]);
+        if (i === 0) path.moveTo(s[0], s[1]); else path.lineTo(s[0], s[1]);
+      });
+      path.closePath();
+    }
+    return path;
+  }
+  function corners(o) {
+    const hw = o.w / 2, hh = o.h / 2;
+    return [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]].map(p => tf(o, p));
+  }
+  function shade(hex, f) {
+    const n = parseInt(hex.slice(1), 16);
+    let r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+    if (f < 0) { r *= 1 + f; g *= 1 + f; b *= 1 + f; }
+    else { r += (255 - r) * f; g += (255 - g) * f; b += (255 - b) * f; }
+    return `rgb(${r | 0},${g | 0},${b | 0})`;
+  }
+
+  function drawHoop() {
+    const W = cv.width / dpr, H = cv.height / dpr;
+    ctx.fillStyle = "#5A5D63"; ctx.fillRect(0, 0, W, H);
+    const [x0, y0] = toScr(0, 0), [x1, y1] = toScr(D.hoop.w, D.hoop.h);
+    // tela
+    ctx.save();
+    ctx.shadowColor = "rgba(0,0,0,.35)"; ctx.shadowBlur = 14;
+    ctx.fillStyle = "#6E7178";
+    roundRect(x0, y0, x1 - x0, y1 - y0, 10 * view.z / 4); ctx.fill();
+    ctx.restore();
+    // cuadrícula cada 10 mm
+    ctx.strokeStyle = "rgba(255,255,255,.08)"; ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = 10; x < D.hoop.w; x += 10) { const s = toScr(x, 0)[0]; ctx.moveTo(s, y0); ctx.lineTo(s, y1); }
+    for (let y = 10; y < D.hoop.h; y += 10) { const s = toScr(0, y)[1]; ctx.moveTo(x0, s); ctx.lineTo(x1, s); }
+    ctx.stroke();
+    // ejes centrales
+    ctx.strokeStyle = "rgba(255,255,255,.18)"; ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    const cx = toScr(D.hoop.w / 2, 0)[0], cy = toScr(0, D.hoop.h / 2)[1];
+    ctx.moveTo(cx, y0); ctx.lineTo(cx, y1); ctx.moveTo(x0, cy); ctx.lineTo(x1, cy); ctx.stroke();
+    // área segura
+    const m = D.margin || 5;
+    const [mx0, my0] = toScr(m, m), [mx1, my1] = toScr(D.hoop.w - m, D.hoop.h - m);
+    ctx.strokeStyle = "rgba(255,214,102,.55)"; ctx.setLineDash([6, 5]);
+    ctx.strokeRect(mx0, my0, mx1 - mx0, my1 - my0);
+    ctx.setLineDash([]);
+    // reglas
+    ctx.fillStyle = "rgba(255,255,255,.75)"; ctx.font = "10px system-ui"; ctx.textAlign = "center";
+    for (let x = 0; x <= D.hoop.w; x += 10) { const s = toScr(x, 0)[0]; ctx.fillText(String(x), s, y0 - 6); }
+    ctx.textAlign = "right";
+    for (let y = 0; y <= D.hoop.h; y += 10) { const s = toScr(0, y)[1]; ctx.fillText(String(y), x0 - 5, s + 3); }
+    ctx.textAlign = "left";
+    ctx.fillText(`Bastidor ${D.hoop.w} × ${D.hoop.h} mm`, x0, y1 + 14);
+  }
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+  }
+
+  function drawObject(o) {
+    if (!o.visible) return;
+    const path = objPath(o);
+    const col = o.color;
+    if (o.stitch === "corrida") {
+      ctx.save();
+      ctx.strokeStyle = col; ctx.lineWidth = Math.max(1, view.z * 0.35);
+      ctx.setLineDash([Math.max(2, view.z * 2) * 0.8, Math.max(1, view.z * 0.4)]);
+      ctx.stroke(path);
+      ctx.restore();
+      return;
+    }
+    ctx.save();
+    ctx.shadowColor = "rgba(0,0,0,.45)"; ctx.shadowBlur = Math.max(2, view.z * 0.6);
+    ctx.shadowOffsetY = Math.max(1, view.z * 0.25);
+    ctx.fillStyle = col;
+    ctx.fill(path, "evenodd");
+    ctx.restore();
+    if (!showStitch) return;
+    // textura de hilo: líneas en la dirección de la puntada
+    ctx.save();
+    ctx.clip(path, "evenodd");
+    const b = screenBounds(o);
+    const satin = o.stitch === "saten";
+    const ang = ((satin ? 90 : o.angle) + o.rot) * Math.PI / 180;
+    const step = Math.max(satin ? 1.6 : 2.2, (o.density || 0.4) * view.z * (satin ? 1.0 : 1.2));
+    const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
+    const R = Math.hypot(b[2] - b[0], b[3] - b[1]) / 2 + 4;
+    const dx = Math.cos(ang), dy = Math.sin(ang), nx = -dy, ny = dx;
+    ctx.lineWidth = Math.max(0.6, step * 0.45);
+    let k = 0;
+    for (let t = -R; t <= R; t += step, k++) {
+      ctx.strokeStyle = k % 2 ? shade(col, -0.16) : shade(col, 0.16);
+      ctx.beginPath();
+      if (satin) {
+        ctx.moveTo(cx + nx * t - dx * R, cy + ny * t - dy * R);
+        ctx.lineTo(cx + nx * t + dx * R, cy + ny * t + dy * R);
+      } else {
+        // relleno: puntadas cortas escalonadas
+        const seg = Math.max(4, 2 * view.z), off = (k % 3) * seg / 3;
+        for (let u = -R + off; u < R; u += seg) {
+          ctx.moveTo(cx + nx * t + dx * u, cy + ny * t + dy * u);
+          ctx.lineTo(cx + nx * t + dx * (u + seg * 0.86), cy + ny * t + dy * (u + seg * 0.86));
+        }
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+    ctx.save();
+    ctx.strokeStyle = shade(col, -0.35); ctx.lineWidth = Math.max(0.6, view.z * 0.12);
+    ctx.stroke(path);
+    ctx.restore();
+  }
+  function screenBounds(o) {
+    const cs = corners(o).map(p => toScr(p[0], p[1]));
+    return [Math.min(...cs.map(c => c[0])), Math.min(...cs.map(c => c[1])),
+            Math.max(...cs.map(c => c[0])), Math.max(...cs.map(c => c[1]))];
+  }
+
+  function drawSelection(o) {
+    const cs = corners(o).map(p => toScr(p[0], p[1]));
+    ctx.save();
+    ctx.strokeStyle = "#FFFFFF"; ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]);
+    ctx.beginPath(); cs.forEach((c, i) => i ? ctx.lineTo(c[0], c[1]) : ctx.moveTo(c[0], c[1])); ctx.closePath(); ctx.stroke();
+    ctx.setLineDash([]);
+    cs.forEach(c => { ctx.fillStyle = "#fff"; ctx.strokeStyle = "#8C1D2C"; ctx.lineWidth = 2; ctx.fillRect(c[0] - 6, c[1] - 6, 12, 12); ctx.strokeRect(c[0] - 6, c[1] - 6, 12, 12); });
+    const r = rotHandle(o);
+    const top = [(cs[0][0] + cs[1][0]) / 2, (cs[0][1] + cs[1][1]) / 2];
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(top[0], top[1]); ctx.lineTo(r[0], r[1]); ctx.stroke();
+    ctx.beginPath(); ctx.arc(r[0], r[1], 7, 0, Math.PI * 2); ctx.fillStyle = "#8C1D2C"; ctx.fill(); ctx.strokeStyle = "#fff"; ctx.stroke();
+    // medidas
+    const w = (o.w * o.scale).toFixed(1), h = (o.h * o.scale).toFixed(1);
+    const label = `${w} × ${h} mm`;
+    ctx.font = "11px system-ui";
+    const tw = ctx.measureText(label).width + 10;
+    const lb = [Math.max(...cs.map(c => c[0])), Math.max(...cs.map(c => c[1]))];
+    ctx.fillStyle = "rgba(20,20,20,.75)"; ctx.fillRect(lb[0] - tw, lb[1] + 10, tw, 18);
+    ctx.fillStyle = "#fff"; ctx.fillText(label, lb[0] - tw + 5, lb[1] + 23);
+    ctx.restore();
+  }
+  function rotHandle(o) {
+    const th = o.rot * Math.PI / 180;
+    const top = tf(o, [0, -o.h / 2]);
+    const s = toScr(top[0], top[1]);
+    return [s[0] + Math.sin(th) * 26, s[1] - Math.cos(th) * 26];
+  }
+
+  function draw() {
+    if (!D) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    drawHoop();
+    for (const o of objs) drawObject(o);
+    const s = objs.find(o => o.id === selected);
+    if (s && s.visible) drawSelection(s);
+  }
+
+  // ------------------------------------------------------------------ Interacción
+  let drag = null;
+  function hit(sx, sy) {
+    for (let i = objs.length - 1; i >= 0; i--) {
+      const o = objs[i];
+      if (!o.visible) continue;
+      if (ctx.isPointInPath(objPath(o), sx * dpr, sy * dpr, "evenodd")) return o;
+    }
+    for (let i = objs.length - 1; i >= 0; i--) {
+      const o = objs[i];
+      if (!o.visible) continue;
+      const b = screenBounds(o);
+      if (sx >= b[0] && sx <= b[2] && sy >= b[1] && sy <= b[3] && (b[2] - b[0]) * (b[3] - b[1]) < 60000) return o;
+    }
+    return null;
+  }
+  function pos(ev) { const r = cv.getBoundingClientRect(); return [ev.clientX - r.left, ev.clientY - r.top]; }
+
+  cv.addEventListener("pointerdown", ev => {
+    if (!D) return;
+    cv.setPointerCapture(ev.pointerId);
+    const [sx, sy] = pos(ev);
+    const s = objs.find(o => o.id === selected);
+    if (s && s.visible) {
+      const r = rotHandle(s);
+      if (Math.hypot(sx - r[0], sy - r[1]) < 12) { drag = { kind: "rot", o: s }; return; }
+      const cs = corners(s).map(p => toScr(p[0], p[1]));
+      for (const c of cs) if (Math.abs(sx - c[0]) < 10 && Math.abs(sy - c[1]) < 10) {
+        const ctr = toScr(s.x, s.y);
+        drag = { kind: "scale", o: s, d0: Math.hypot(sx - ctr[0], sy - ctr[1]), s0: s.scale };
+        return;
+      }
+    }
+    const o = hit(sx, sy);
+    if (o) {
+      if (selected !== o.id) { selected = o.id; renderSide(); }
+      const [mx, my] = toMm(sx, sy);
+      drag = { kind: "move", o: o, dx: mx - o.x, dy: my - o.y, moved: false };
+    } else {
+      if (selected) { selected = null; renderSide(); }
+      drag = { kind: "pan", sx: sx, sy: sy, vx: view.x, vy: view.y };
+    }
+    draw();
+  });
+  cv.addEventListener("pointermove", ev => {
+    if (!drag) return;
+    const [sx, sy] = pos(ev);
+    const o = drag.o;
+    if (drag.kind === "pan") { view.x = drag.vx + sx - drag.sx; view.y = drag.vy + sy - drag.sy; }
+    else if (drag.kind === "move") {
+      const [mx, my] = toMm(sx, sy);
+      o.x = +(mx - drag.dx).toFixed(2); o.y = +(my - drag.dy).toFixed(2); drag.moved = true;
+    } else if (drag.kind === "scale") {
+      const ctr = toScr(o.x, o.y);
+      o.scale = Math.max(0.1, Math.min(5, +(drag.s0 * Math.hypot(sx - ctr[0], sy - ctr[1]) / drag.d0).toFixed(3)));
+      drag.moved = true;
+    } else if (drag.kind === "rot") {
+      const ctr = toScr(o.x, o.y);
+      let a = Math.atan2(sx - ctr[0], -(sy - ctr[1])) * 180 / Math.PI;
+      if (!ev.shiftKey) a = Math.round(a / 5) * 5;
+      o.rot = +a.toFixed(1); drag.moved = true;
+    }
+    draw();
+    if (drag.kind !== "pan") renderTransformFields();
+  });
+  cv.addEventListener("pointerup", () => {
+    if (drag && drag.kind !== "pan" && drag.moved) commit();
+    drag = null;
+  });
+  cv.addEventListener("wheel", ev => {
+    ev.preventDefault();
+    const [sx, sy] = pos(ev);
+    zoomAt(sx, sy, ev.deltaY < 0 ? 1.15 : 1 / 1.15);
+  }, { passive: false });
+  function zoomAt(sx, sy, f) {
+    const [mx, my] = toMm(sx, sy);
+    view.z = Math.max(0.8, Math.min(40, view.z * f));
+    view.x = sx - mx * view.z; view.y = sy - my * view.z;
+    updateZoomLabel(); draw();
+  }
+  document.addEventListener("keydown", ev => {
+    const s = objs.find(o => o.id === selected);
+    if (!s || /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;
+    const st = ev.shiftKey ? 5 : 1;
+    const moves = { ArrowLeft: [-st, 0], ArrowRight: [st, 0], ArrowUp: [0, -st], ArrowDown: [0, st] };
+    if (moves[ev.key]) { s.x += moves[ev.key][0]; s.y += moves[ev.key][1]; draw(); renderTransformFields(); commit(); ev.preventDefault(); }
+    if (ev.key === "Delete" || ev.key === "Backspace") { removeSelected(); ev.preventDefault(); }
+  });
+
+  // ------------------------------------------------------------------ Barra
+  const $ = id => document.getElementById(id);
+  $("bZoomIn").onclick = () => zoomAt(stage.clientWidth / 2, stage.clientHeight / 2, 1.25);
+  $("bZoomOut").onclick = () => zoomAt(stage.clientWidth / 2, stage.clientHeight / 2, 0.8);
+  $("bFit").onclick = () => { fit(); draw(); };
+  $("bStitchView").onclick = () => { showStitch = !showStitch; $("bStitchView").classList.toggle("on", showStitch); draw(); };
+  $("bAddText").onclick = () => { addingText = !addingText; renderSide(); };
+  $("bDup").onclick = () => { if (selected) commit({ type: "duplicate", id: selected }); };
+  $("bDel").onclick = removeSelected;
+  $("bUp").onclick = () => moveSel(-1);
+  $("bDown").onclick = () => moveSel(1);
+  $("bCenterH").onclick = () => { const s = sel(); if (s) { s.x = D.hoop.w / 2; draw(); renderTransformFields(); commit(); } };
+  $("bCenterV").onclick = () => { const s = sel(); if (s) { s.y = D.hoop.h / 2; draw(); renderTransformFields(); commit(); } };
+  function sel() { return objs.find(o => o.id === selected); }
+  function removeSelected() {
+    if (!selected) return;
+    objs = objs.filter(o => o.id !== selected); selected = null;
+    renderSide(); draw(); commit();
+  }
+  function moveSel(d) {
+    const i = objs.findIndex(o => o.id === selected);
+    const j = i + d;
+    if (i < 0 || j < 0 || j >= objs.length) return;
+    [objs[i], objs[j]] = [objs[j], objs[i]];
+    renderSide(); draw(); commit();
+  }
+  function updateToolbar() {
+    const has = !!selected;
+    ["bDup", "bDel", "bUp", "bDown", "bCenterH", "bCenterV"].forEach(id => $(id).disabled = !has);
+    $("bAddText").classList.toggle("on", addingText);
+  }
+
+  // ------------------------------------------------------------------ Paleta
+  function buildPalette() {
+    const p = $("palette");
+    const s = sel();
+    const used = [...new Set(objs.map(o => o.color.toUpperCase()))];
+    let html = '<span class="lbl">Hilos</span>';
+    for (const c of D.palette) {
+      html += `<span class="sw ${s && s.color.toUpperCase() === c.hex.toUpperCase() ? "cur" : ""}" data-c="${c.hex}" title="${c.name} ${c.hex}" style="background:${c.hex}"></span>`;
+    }
+    html += `<input type="color" id="customColor" title="Otro color" value="${s ? s.color : "#C8102E"}">`;
+    if (used.length) {
+      html += '<span class="lbl" style="margin-left:10px">En el diseño</span>';
+      for (const c of used) html += `<span class="sw" data-c="${c}" title="${c}" style="background:${c}"></span>`;
+    }
+    p.innerHTML = html;
+    p.querySelectorAll(".sw").forEach(el => el.onclick = () => applyColor(el.dataset.c));
+    $("customColor").onchange = ev => applyColor(ev.target.value.toUpperCase());
+  }
+  function applyColor(c) {
+    if (addingText) { newTextColor = c; renderSide(); return; }
+    const s = sel(); if (!s) return;
+    s.color = c; draw(); buildPalette(); renderSide(); commit();
+  }
+
+  // ------------------------------------------------------------------ Panel
+  let newTextColor = "#F7F7F2";
+  const draft = { text: "", font: null, size: 8, align: "center" };   // texto nuevo en edición
+  const stitchIcons = {
+    auto: '<svg viewBox="0 0 30 18"><path d="M3 15 L9 3 L15 15 L21 3 L27 15" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>',
+    saten: '<svg viewBox="0 0 30 18"><path d="M4 3 L8 15 M8 3 L12 15 M12 3 L16 15 M16 3 L20 15 M20 3 L24 15 M24 3 L27 13" stroke="currentColor" stroke-width="1.5"/></svg>',
+    tatami: '<svg viewBox="0 0 30 18"><path d="M2 4 H10 M12 4 H20 M22 4 H28 M5 9 H13 M15 9 H23 M25 9 H28 M2 14 H8 M10 14 H18 M20 14 H28" stroke="currentColor" stroke-width="1.6"/></svg>',
+    corrida: '<svg viewBox="0 0 30 18"><path d="M2 9 H28" stroke="currentColor" stroke-width="1.8" stroke-dasharray="4 2"/></svg>',
+  };
+
+  function renderSide() {
+    updateToolbar();
+    const side = $("side");
+    const s = sel();
+    let h = "";
+    if (addingText) {
+      const fonts = D.fonts.map(f => `<option ${f === draft.font ? "selected" : ""}>${f}</option>`).join("");
+      const al = a => (draft.align === a ? "selected" : "");
+      h += `<div class="sec"><h4>Agregar texto</h4>
+        <textarea id="ntText" placeholder="Escribe un nombre, una frase o una lista (un nombre por línea)">${esc(draft.text)}</textarea>
+        <div class="row" style="margin-top:7px"><label>Fuente</label><select id="ntFont">${fonts}</select></div>
+        <div class="row"><label>Alto letras</label><input type="number" id="ntSize" value="${draft.size}" min="3" max="60" step="0.5"><span class="val">mm</span></div>
+        <div class="row"><label>Alineación</label><select id="ntAlign"><option value="center" ${al("center")}>Centrada</option><option value="left" ${al("left")}>Izquierda</option><option value="right" ${al("right")}>Derecha</option></select></div>
+        <div class="row"><label>Color</label><span class="sw" style="background:${newTextColor}"></span><span class="note">elige abajo en la paleta</span></div>
+        <button class="primary" id="ntAdd">Agregar al bastidor</button>
+        <p class="note">Las letras se bordan en satén. Usa al menos 5 mm de alto para que se lean bien.</p></div>`;
+    }
+    if (s) {
+      const dens = s.stitch === "corrida" ? [1, 4, 0.5] : [0.3, 1.2, 0.02];
+      h += `<div class="sec"><h4>Objeto seleccionado</h4>
+        <div class="row"><label>Nombre</label><input type="text" id="pName" value="${esc(s.name)}"></div>
+        <div class="row"><label>Color</label><span class="sw" style="background:${s.color}"></span><span class="note">${s.color} · cambia en la paleta</span></div></div>
+        <div class="sec"><h4>Puntada</h4><div class="stitch-btns">`;
+      for (const k of Object.keys(D.stitch_types)) {
+        h += `<button data-st="${k}" class="${s.stitch === k ? "on" : ""}">${stitchIcons[k] || ""}${D.stitch_types[k]}</button>`;
+      }
+      h += `</div>
+        <div class="row"><label>${s.stitch === "corrida" ? "Largo" : "Densidad"}</label><input type="range" id="pDens" min="${dens[0]}" max="${dens[1]}" step="${dens[2]}" value="${s.density}"><span class="val" id="vDens">${(+s.density).toFixed(2)} mm</span></div>
+        <div class="row"><label>Ángulo</label><input type="range" id="pAng" min="0" max="180" step="5" value="${s.angle}" ${s.stitch === "tatami" || s.stitch === "auto" ? "" : "disabled"}><span class="val" id="vAng">${s.angle}°</span></div>
+        <p class="note">${stitchNote(s.stitch)}</p></div>
+        <div class="sec"><h4>Posición y tamaño</h4>
+        <div class="row"><label>X / Y (mm)</label><input type="number" id="pX" step="0.5" value="${s.x.toFixed(1)}"><input type="number" id="pY" step="0.5" value="${s.y.toFixed(1)}"></div>
+        <div class="row"><label>Ancho (mm)</label><input type="number" id="pW" step="0.5" value="${(s.w * s.scale).toFixed(1)}"><span class="val" id="vH">alto ${(s.h * s.scale).toFixed(1)}</span></div>
+        <div class="row"><label>Rotación</label><input type="number" id="pRot" step="5" value="${(+s.rot).toFixed(0)}"><span class="val">grados</span></div></div>`;
+      if (s.kind === "texto") {
+        const fonts = D.fonts.map(f => `<option ${f === s.font ? "selected" : ""}>${f}</option>`).join("");
+        h += `<div class="sec"><h4>Texto</h4>
+          <textarea id="tText">${esc(s.text)}</textarea>
+          <div class="row" style="margin-top:7px"><label>Fuente</label><select id="tFont">${fonts}</select></div>
+          <div class="row"><label>Alto letras</label><input type="number" id="tSize" value="${s.size}" min="3" max="60" step="0.5"><span class="val">mm</span></div>
+          <div class="row"><label>Alineación</label><select id="tAlign">${["center", "left", "right"].map(a => `<option value="${a}" ${a === s.align ? "selected" : ""}>${{center: "Centrada", left: "Izquierda", right: "Derecha"}[a]}</option>`).join("")}</select></div>
+          <button class="primary" id="tApply">Aplicar cambios del texto</button></div>`;
+      }
+    } else if (!addingText) {
+      h += `<div class="sec"><h4>Edición</h4><p class="empty">Toca un objeto en el bastidor o en la secuencia para cambiar su puntada, color, tamaño o posición. Con «Texto» agregas nombres o frases.</p></div>`;
+    }
+    h += `<div class="sec"><h4>Secuencia de bordado</h4><ul class="seq">`;
+    objs.forEach((o, i) => {
+      h += `<li data-id="${o.id}" class="${o.id === selected ? "sel" : ""} ${o.visible ? "" : "hidden"}">
+        <span class="num">${i + 1}</span><span class="sw" style="background:${o.color}"></span>
+        <span class="nm" title="${esc(o.name)}">${esc(o.name)}</span><span class="st">${D.stitch_types[o.stitch] || ""}</span>
+        <button class="eye" data-eye="${o.id}" title="Mostrar u ocultar (no se borda si está oculto)">${o.visible ? "👁" : "◌"}</button></li>`;
+    });
+    if (!objs.length) h += `<li class="empty">Sin objetos</li>`;
+    h += `</ul><p class="note">Se borda de arriba hacia abajo. Usa ▲ ▼ para cambiar el orden.</p></div>`;
+    side.innerHTML = h;
+    bindSide();
+    setHeight();
+  }
+  function stitchNote(st) {
+    return { auto: "El sistema elige: satén en trazos angostos y relleno en zonas anchas.",
+             saten: "Zigzag apretado de lado a lado. Ideal para letras, bordes y anillos (hasta 4,5 mm de ancho).",
+             tatami: "Relleno de puntadas cortas en filas. Para zonas anchas; el ángulo cambia el brillo del hilo.",
+             corrida: "Una línea de puntadas por el contorno. Para detalles finos o pespuntes." }[st] || "";
+  }
+  function esc(t) { return String(t || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;"); }
+
+  function bindSide() {
+    const side = $("side");
+    side.querySelectorAll(".seq li[data-id]").forEach(li => li.onclick = ev => {
+      if (ev.target.dataset.eye) return;
+      selected = li.dataset.id; addingText = false; renderSide(); buildPalette(); draw();
+    });
+    side.querySelectorAll("[data-eye]").forEach(b => b.onclick = () => {
+      const o = objs.find(x => x.id === b.dataset.eye); o.visible = !o.visible; renderSide(); draw(); commit();
+    });
+    const s = sel();
+    if (addingText) {
+      const keep = () => { draft.text = $("ntText").value; draft.font = $("ntFont").value;
+                           draft.size = +$("ntSize").value; draft.align = $("ntAlign").value; };
+      ["ntText", "ntFont", "ntSize", "ntAlign"].forEach(id => { $(id).oninput = keep; $(id).onchange = keep; });
+      $("ntAdd").onclick = () => {
+        keep();
+        const text = $("ntText").value;
+        if (!text.trim()) { $("ntText").focus(); return; }
+        addingText = false;
+        draft.text = "";
+        commit({ type: "add_text", text: text, font: $("ntFont").value, size: +$("ntSize").value,
+                 align: $("ntAlign").value, color: newTextColor });
+        renderSide();
+      };
+    }
+    if (!s) return;
+    side.querySelectorAll("[data-st]").forEach(b => b.onclick = () => {
+      if (s.stitch === b.dataset.st) return;
+      s.stitch = b.dataset.st;
+      s.density = D.default_density[s.stitch] || s.density;
+      renderSide(); draw(); commit();
+    });
+    $("pDens").oninput = ev => { s.density = +ev.target.value; $("vDens").textContent = s.density.toFixed(2) + " mm"; draw(); };
+    $("pDens").onchange = () => commit();
+    $("pAng").oninput = ev => { s.angle = +ev.target.value; $("vAng").textContent = s.angle + "°"; draw(); };
+    $("pAng").onchange = () => commit();
+    $("pName").onchange = ev => { s.name = ev.target.value; renderSide(); commit(); };
+    $("pX").onchange = ev => { s.x = +ev.target.value; draw(); commit(); };
+    $("pY").onchange = ev => { s.y = +ev.target.value; draw(); commit(); };
+    $("pW").onchange = ev => { const w = +ev.target.value; if (w > 0) { s.scale = Math.max(0.1, Math.min(5, w / s.w)); renderSide(); draw(); commit(); } };
+    $("pRot").onchange = ev => { s.rot = +ev.target.value; draw(); commit(); };
+    if (s.kind === "texto") {
+      $("tApply").onclick = () => {
+        s.text = $("tText").value; s.font = $("tFont").value; s.size = +$("tSize").value; s.align = $("tAlign").value;
+        commit();
+      };
+    }
+  }
+  function renderTransformFields() {
+    const s = sel(); if (!s || !$("pX")) return;
+    $("pX").value = s.x.toFixed(1); $("pY").value = s.y.toFixed(1);
+    $("pW").value = (s.w * s.scale).toFixed(1); $("vH").textContent = "alto " + (s.h * s.scale).toFixed(1);
+    $("pRot").value = (+s.rot).toFixed(0);
+  }
+
+  send("streamlit:componentReady", { apiVersion: 1 });
+})();
+</script>
+</body>
+</html>

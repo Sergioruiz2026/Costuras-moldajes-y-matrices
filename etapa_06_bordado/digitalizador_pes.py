@@ -569,7 +569,8 @@ def _emit_tatami(st: _Stitcher, comp: np.ndarray, spacing_px: float,
             ltr = not ltr
 
 
-def _emit_fill(st: _Stitcher, comp: np.ndarray, spacing_px: float) -> None:
+def _emit_fill(st: _Stitcher, comp: np.ndarray, spacing_px: float,
+               angle_deg: float = FILL_ANGLE_DEG) -> None:
     """Relleno prolijo para áreas anchas:
       1. contorno corrido 0,3 mm hacia adentro (marca el borde),
       2. base de refuerzo cruzada (-45°, filas cada 2 mm) que sostiene la tela,
@@ -582,9 +583,9 @@ def _emit_fill(st: _Stitcher, comp: np.ndarray, spacing_px: float) -> None:
         curves = [c - 1 for c in _contours_at(dist, inset)]
         _run_curves(st, curves, travel, STITCH_LENGTH_MM * RES_PX_PER_MM)
         _emit_tatami(st, inner, UNDERLAY_SPACING_MM * RES_PX_PER_MM,
-                     angle_deg=FILL_ANGLE_DEG + 90, stitch_mm=UNDERLAY_STITCH_MM,
+                     angle_deg=angle_deg + 90, stitch_mm=UNDERLAY_STITCH_MM,
                      travel=travel)
-    _emit_tatami(st, comp, spacing_px, angle_deg=FILL_ANGLE_DEG,
+    _emit_tatami(st, comp, spacing_px, angle_deg=angle_deg,
                  stitch_mm=FILL_STITCH_MM, travel=travel)
 
 
@@ -703,10 +704,10 @@ def _satin_branches(comp: np.ndarray) -> Tuple[List[Tuple[np.ndarray, bool]], np
 
 
 def _emit_satin(st: _Stitcher, comp: np.ndarray, branches, dist: np.ndarray,
-                spacing_px: float) -> None:
+                spacing_px: float, density_mm: Optional[float] = None) -> None:
     """Satén: zigzag de lado a lado de la franja cada SATIN_DENSITY_MM, con
     refuerzo (underlay) de puntada corrida por el centro antes del zigzag."""
-    density = SATIN_DENSITY_MM * RES_PX_PER_MM
+    density = (density_mm / 2 if density_mm else SATIN_DENSITY_MM) * RES_PX_PER_MM
     min_half = SATIN_MIN_WIDTH_MM * RES_PX_PER_MM / 2
     max_half = SATIN_MAX_WIDTH_MM * RES_PX_PER_MM / 2
     pull = SATIN_PULL_MM * RES_PX_PER_MM

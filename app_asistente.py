@@ -38,6 +38,15 @@ from etapa_03_motor_matriz.patronaje_2d import compute_pattern_matrix
 from etapa_04_calculadora_insumos.presupuesto_materiales import calculate_materials
 from etapa_05_portafolio_mercado.gestor_disenos import load_portfolio, save_portfolio
 from etapa_06_bordado.digitalizador_pes import digitize_image_to_pes
+from etapa_06_bordado.editor_bordado import (
+    apply_editor_changes,
+    build_pes_from_design,
+    design_from_image,
+    design_warnings,
+    editor_payload,
+    new_design,
+)
+from etapa_06_bordado.editor_ui import editor_bordado
 
 
 STEPS = ["Idea", "Bosquejo", "Medidas", "Molde", "Resultado"]
@@ -1870,32 +1879,41 @@ updateUI();
 def _embroidery_step() -> None:
     st.markdown("## 🧵 Bordado a Máquina · Brother PES")
     st.info(
-        "Digitaliza imágenes simples en rellenos de puntada para bordadoras Brother. "
-        "PES 6 conserva colores RGB; PES 1 usa la paleta Brother tradicional.",
+        "Convierte tu imagen en un diseño editable: elige la puntada, el color y el tamaño de "
+        "cada zona, agrega nombres o frases y genera el archivo PES para tu bordadora Brother.",
         icon="ℹ️",
     )
 
-    # --- Flujo de trabajo (siempre visible) ---
     wf_steps = [
-        ("1", "Subir imagen", "PNG/JPG limpio con formas bien definidas y fondo uniforme"),
-        ("2", "Configurar", "Bastidor, cantidad de colores y separación de puntadas"),
-        ("3", "Digitalizar", "El motor genera rellenos y contornos automáticamente"),
-        ("4", "Revisar plan", "Secuencia de hilos, tiempo estimado y consumo"),
-        ("5", "Exportar", "Descarga el .pes y cópialo al pendrive USB de tu bordadora"),
+        ("1", "Subir imagen", "PNG/JPG con formas definidas, o empieza solo con textos"),
+        ("2", "Crear diseño", "Se separa en zonas por color: rellenos y trazos"),
+        ("3", "Editar", "Puntada, densidad, ángulo, color, tamaño, posición y orden"),
+        ("4", "Generar PES", "Puntadas reales, animación y plan de hilos"),
+        ("5", "Exportar", "Descarga el .pes y cópialo al pendrive de tu bordadora"),
     ]
     cards_html = "".join(
-        f'<div class="emb-wf-card">'
-        f'<div class="emb-wf-num">{num}</div>'
-        f'<div class="emb-wf-title">{title}</div>'
-        f'<div class="emb-wf-desc">{desc}</div>'
-        f'</div>'
+        f'<div class="emb-wf-card"><div class="emb-wf-num">{num}</div>'
+        f'<div class="emb-wf-title">{title}</div><div class="emb-wf-desc">{desc}</div></div>'
         for num, title, desc in wf_steps
     )
     st.markdown(
-        f'<p class="section-title">Flujo de trabajo</p>'
-        f'<div class="emb-wf-wrap">{cards_html}</div>',
+        f'<p class="section-title">Flujo de trabajo</p><div class="emb-wf-wrap">{cards_html}</div>',
         unsafe_allow_html=True,
     )
+
+    hoop_options = {
+        "100 × 100 mm": (100.0, 100.0),
+        "130 × 180 mm": (130.0, 180.0),
+        "180 × 130 mm": (180.0, 130.0),
+        "200 × 200 mm": (200.0, 200.0),
+    }
+    ss = st.session_state
+    ss.setdefault("emb_design", None)
+    ss.setdefault("emb_version", 0)
+    ss.setdefault("emb_seq", 0)
+    ss.setdefault("emb_history", [])
+    ss.setdefault("emb_selected", None)
+    ss.setdefault("emb_select_last", False)
 
     uploaded = st.file_uploader(
         "Sube un diseño PNG, JPG o WEBP",
@@ -1904,36 +1922,19 @@ def _embroidery_step() -> None:
         help="Mejores resultados con dibujos limpios, formas grandes y fondo uniforme.",
     )
 
-    if uploaded is None:
-        st.caption("El archivo .pes se descarga y luego se copia a un pendrive USB compatible con tu bordadora.")
-        return
-
-    hoop_options = {
-        "100 × 100 mm": (100.0, 100.0),
-        "130 × 180 mm": (130.0, 180.0),
-        "180 × 130 mm": (180.0, 130.0),
-        "200 × 200 mm": (200.0, 200.0),
-    }
-
     with st.container(border=True):
-        st.markdown("#### Configuración del bordado")
+        st.markdown("#### Configuración")
         col_a, col_b = st.columns(2, gap="medium")
-
         with col_a:
             hoop_label = st.selectbox("Bastidor Brother", list(hoop_options), index=1, key="hoop_sel")
             hoop_w, hoop_h = hoop_options[hoop_label]
             design_w = st.slider(
-                "Ancho del diseño (mm)", 10, int(hoop_w - 10),
+                "Ancho inicial del diseño (mm)", 10, int(hoop_w - 10),
                 min(80, int(hoop_w - 10)), step=5, key="design_w_sl",
+                help="Después puedes agrandar o achicar cada objeto en el editor.",
             )
             max_colors = st.slider("Máximo de colores", 1, 12, 8, key="max_col_sl")
-
         with col_b:
-            row_sp = st.select_slider(
-                "Separación entre filas (mm)",
-                options=[0.35, 0.4, 0.5, 0.6, 0.75, 1.0], value=0.35, key="row_sp_sl",
-                help="0,35 mm = relleno tupido sin separaciones (recomendado). Mayor separación = menos puntadas, relleno más abierto.",
-            )
             pes_ver = st.selectbox(
                 "Versión PES", [6, 1],
                 format_func=lambda v: "PES 6 · RGB" if v == 6 else "PES 1 · Paleta Brother",
@@ -1941,27 +1942,82 @@ def _embroidery_step() -> None:
             )
             remove_bg = st.checkbox("Eliminar fondo blanco / muy claro", value=True, key="rem_bg_cb")
 
-    image_bytes = uploaded.getvalue()
-    options = (hoop_w, hoop_h, design_w, max_colors, row_sp, remove_bg, pes_ver)
-    result_key = hashlib.sha256(image_bytes + repr(options).encode()).hexdigest()
+        c1, c2 = st.columns(2)
+        if c1.button("✨ Crear diseño editable desde la imagen", type="primary",
+                     use_container_width=True, disabled=uploaded is None, key="emb_create"):
+            try:
+                with st.spinner("Separando colores y zonas…"):
+                    design = design_from_image(
+                        uploaded.getvalue(), hoop_w, hoop_h, float(design_w), max_colors, remove_bg,
+                    )
+            except ValueError as exc:
+                st.error(str(exc))
+            else:
+                ss.emb_design, ss.emb_history = design, []
+                ss.emb_version += 1
+                ss.emb_selected, ss["pes_result"] = None, None
+                st.rerun()
+        if c2.button("🔤 Empezar solo con textos / nombres", use_container_width=True, key="emb_blank"):
+            ss.emb_design, ss.emb_history = new_design(hoop_w, hoop_h), []
+            ss.emb_version += 1
+            ss.emb_selected, ss["pes_result"] = None, None
+            st.rerun()
 
-    if st.session_state.get("pes_result_key") != result_key:
-        st.session_state["pes_result"] = None
-        st.session_state["pes_result_key"] = result_key
+    design = ss.emb_design
+    if design is None:
+        st.caption("Crea el diseño desde una imagen o empieza con textos para abrir el editor.")
+        return
+    if (design["hoop"]["w"], design["hoop"]["h"]) != (hoop_w, hoop_h):
+        design = dict(design, hoop={"w": hoop_w, "h": hoop_h})
+        ss.emb_design = design
 
-    if st.button("Digitalizar y generar PES", type="primary", use_container_width=True, key="emb_btn"):
+    # --- Editor ---
+    st.markdown("#### ✏️ Editor de bordado")
+    change = editor_bordado(
+        editor_payload(design), ss.emb_version, ss.emb_seq,
+        selected=ss.emb_selected, select_last=ss.emb_select_last,
+        key=f"emb_editor_{ss.emb_version}",
+    )
+    ss.emb_select_last = False
+    if change and change.get("version") == ss.emb_version and change.get("seq", 0) > ss.emb_seq:
         try:
-            with st.spinner("Analizando colores y generando puntadas…"):
-                st.session_state["pes_result"] = digitize_image_to_pes(
-                    image_bytes, hoop_w, hoop_h, float(design_w),
-                    max_colors, row_sp, remove_bg, pes_ver,
-                )
+            updated = apply_editor_changes(design, change)
         except ValueError as exc:
-            st.session_state["pes_result"] = None
+            ss.emb_seq = change["seq"]
             st.error(str(exc))
+        else:
+            ss.emb_history = (ss.emb_history + [design])[-30:]
+            ss.emb_design = updated
+            ss.emb_seq = change["seq"]
+            ss.emb_selected = change.get("selected")
+            action = (change.get("action") or {}).get("type")
+            ss.emb_select_last = action in ("add_text", "duplicate")
+            ss["pes_result"] = None
+            st.rerun()
 
-    result = st.session_state.get("pes_result")
+    for warning in design_warnings(design):
+        st.warning(warning, icon="⚠️")
+
+    b1, b2, b3 = st.columns([1, 2, 1])
+    if b1.button("↶ Deshacer", use_container_width=True, disabled=not ss.emb_history, key="emb_undo"):
+        ss.emb_design = ss.emb_history.pop()
+        ss.emb_version += 1
+        ss["pes_result"] = None
+        st.rerun()
+    if b2.button("🧵 Generar PES con lo editado", type="primary", use_container_width=True, key="emb_btn"):
+        try:
+            with st.spinner("Generando puntadas por objeto…"):
+                ss["pes_result"] = build_pes_from_design(design, pes_ver)
+        except ValueError as exc:
+            ss["pes_result"] = None
+            st.error(str(exc))
+    if b3.button("Empezar de nuevo", use_container_width=True, key="emb_reset"):
+        ss.emb_design, ss.emb_history, ss["pes_result"] = None, [], None
+        st.rerun()
+
+    result = ss.get("pes_result")
     if result is None:
+        st.caption("Cuando termines de editar, presiona «Generar PES» para ver las puntadas reales y descargar.")
         return
 
     # Resultados
@@ -1990,7 +2046,7 @@ def _embroidery_step() -> None:
         m3.metric("Colores", len(result["colors"]))
         st.caption(
             f"Pipeline: {result['stitch_type']}  ·  "
-            f"Separación: {result['row_spacing_mm']:g} mm  ·  PES {result['pes_version']}"
+            f"Densidad típica: {result['row_spacing_mm']:g} mm  ·  PES {result['pes_version']}"
         )
 
         # Paleta de colores
@@ -2018,7 +2074,8 @@ def _embroidery_step() -> None:
         st.markdown(timeline_html, unsafe_allow_html=True)
 
     # Descarga
-    fname = re.sub(r"[^A-Za-z0-9_-]+", "_", os.path.splitext(uploaded.name)[0]).strip("_") or "bordado_loreto"
+    base_name = os.path.splitext(uploaded.name)[0] if uploaded is not None else "bordado_textos"
+    fname = re.sub(r"[^A-Za-z0-9_-]+", "_", base_name).strip("_") or "bordado_loreto"
     st.download_button(
         "⬇ Descargar archivo Brother PES",
         data=result["file_bytes"],
@@ -2029,7 +2086,7 @@ def _embroidery_step() -> None:
         key="emb_dl",
     )
     st.caption(
-        "Para reducir puntadas: aumenta la separación entre filas o reduce los colores. "
+        "Para reducir puntadas: en el editor baja la densidad (más mm entre filas) o usa menos colores. "
         "Prueba siempre en tela de descarte antes de bordar la prenda definitiva."
     )
     st.warning(
